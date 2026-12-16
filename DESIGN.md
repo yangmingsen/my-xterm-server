@@ -76,6 +76,7 @@ flowchart TB
 erDiagram
     t_user ||--o{ t_host_group : owns
     t_user ||--o{ t_host : owns
+    t_host_group ||--o{ t_host_group : parent_of
     t_host_group ||--o| t_host : groups
 
     t_user {
@@ -90,13 +91,14 @@ erDiagram
     t_host_group {
         varchar id PK
         varchar user_id FK "所属用户"
-        varchar name "分组名"
+        varchar name "文件夹名"
+        varchar parent_id FK "父文件夹, 空=根目录"
         int sort_order
     }
     t_host {
         varchar id PK
         varchar user_id FK "所属用户"
-        varchar group_id FK "可空=未分组"
+        varchar group_id FK "所属文件夹, 非空"
         varchar name "会话名"
         varchar host
         int port "默认22"
@@ -112,9 +114,10 @@ erDiagram
     }
 ```
 
-- 建表脚本：`src/main/resources/schema.sql`，由 `spring.sql.init.mode=always` 在启动时执行（`CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS`，幂等）。
+- 建表脚本：`src/main/resources/schema.sql`，由 `spring.sql.init.mode=always` 在启动时执行（`CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS`，幂等）。旧库通过 `INFORMATION_SCHEMA` 判断后 `ALTER TABLE ADD COLUMN parent_id` 迁移（MySQL 5.7 无 `ADD COLUMN IF NOT EXISTS`）。
+- `t_host_group.parent_id` 形成文件夹树；`DataInitializer` 为每个用户初始化固定 id `ungrouped_<userId>` 的真实「未分组」根文件夹，并把历史 `group_id IS NULL` 的会话迁移进去。内置根目录可重命名；若被删除，服务端只清空其子目录并自动重置为「未分组」，不会让树根消失。
 - 唯一键 `uk_user_username (username, deleted)` 配合逻辑删除：删除后 `deleted=1` 释放账号名，未被删除的账号名保持唯一。
-- 索引：`idx_group_user(user_id)`、`idx_host_user(user_id)`、`idx_host_group(group_id)` 支撑按用户/分组过滤。
+- 索引：`idx_group_user(user_id)`、`idx_group_parent(parent_id)`、`idx_host_user(user_id)`、`idx_host_group(group_id)` 支撑按用户/文件夹过滤。
 - `MyMetaObjectHandler` 自动填充 `createTime` / `updateTime` / `deleted`；MyBatis-Plus 全局配置 `map-underscore-to-camel-case: true`。
 
 ---
@@ -178,6 +181,8 @@ WebSocket 连接不经过 MVC 拦截器，因此单独实现 `AuthHandshakeInter
 - 写入：`HostServiceImpl.saveHost` 接收 `HostDTO` 明文 → 加密入库；编辑时 `keepCredential=true` 表示保留原凭据（明文留空则不覆盖）。
 - 读取：`HostVO` **不返回任何密文或明文**，仅带 `hasPassword` / `hasPrivateKey` 布尔标记，供前端显示「已配置」。
 - 使用：`SshSessionManager.open` 时才解密，解密后仅存在于内存并立即用于建立连接。
+- 导入导出：`GET /api/hosts/export` 是特权出口，由 `session.export.include-credentials` 控制是否把 `password` / `privateKey` / `passphrase` **解密成明文写入 JSON**。默认为 `true`（方便导出后直接再导入，适合本地可信环境），可在 `application.yml` 改为 `false` 只导出会话配置。
+- 导入：`POST /api/hosts/import` 接收明文凭据（来自上述 JSON 或用户自写 JSON），服务端按同样的 AES-GCM 流程加密入库；目标分组强制取自请求顶层 `groupId`，忽略会话自身的 `id` / `groupId`，防止越权写入。
 
 ---
 
@@ -312,9 +317,11 @@ sequenceDiagram
 | 会话 | GET | `/api/hosts` | 列出我的会话（VO，无明文凭据） |
 | 会话 | POST | `/api/hosts` | 新建/编辑会话（凭据加密入库） |
 | 会话 | DELETE | `/api/hosts/{id}` | 删除会话（逻辑删除） |
+| 会话 | GET | `/api/hosts/export?groupId=` | 导出分组会话 JSON；是否含凭据明文由配置控制 |
+| 会话 | POST | `/api/hosts/import` | 批量导入会话到指定分组，返回成功条数 |
 | 分组 | GET | `/api/groups` | 列出我的分组 |
-| 分组 | POST | `/api/groups` | 新建/编辑分组 |
-| 分组 | DELETE | `/api/groups/{id}` | 删除分组（组内会话转为未分组） |
+| 分组 | POST | `/api/groups` | 新建/编辑文件夹（支持 `parentId`） |
+| 分组 | DELETE | `/api/groups/{id}` | 删除文件夹及子目录（会话转为未分组） |
 | SFTP | 见第 7 节 | `/api/sftp/**` | 文件管理 |
 | 终端 | WS | `/ws/terminal?token=` | 见第 6.6 节 |
 
@@ -330,16 +337,17 @@ top.yms.xterm
 ├── common/        R.java           统一响应
 ├── config/        MybatisPlusConfig / WebConfig(CORS+拦截器) / WebSocketConfig
 │                  MyMetaObjectHandler(字段填充) / DataInitializer(默认账号)
+│                  SessionExportProperties(会话导出是否含明文凭据)
 ├── controller/    Auth / Host / Group / File(SFTP)
-├── dto/           Login / Register / Host / Group 请求对象
-├── vo/            HostVO（脱敏视图）
+├── dto/           Login / Register / Host / Group / SessionImport 请求对象
+├── vo/            HostVO（脱敏视图）/ HostExportVO / SessionExportVO
 ├── entity/        BaseEntity / User / HostGroup / Host
 ├── exception/     BusinessException / GlobalExceptionHandler
 ├── interceptor/   AuthInterceptor（JWT + UserContext）
 ├── mapper/        UserMapper / HostMapper / HostGroupMapper
 ├── service/       UserService / HostService / HostGroupService（impl 子包）
 ├── ssh/           TerminalSession / SshSessionManager / SftpService
-├── util/          JwtUtil / AesUtil / UserContext
+├── util/          JwtUtil / AesUtil / UserContext / GroupUtil(内置未分组id)
 └── websocket/     AuthHandshakeInterceptor / TerminalWebSocketHandler
 ```
 
@@ -365,6 +373,7 @@ top.yms.xterm
 
 - SSH 主机密钥校验使用 `PromiscuousVerifier`（接受任意密钥），存在中间人风险，仅适合可信内网/测试环境。生产应改为 `KnownHostsVerifier` 或首连信任+指纹确认机制。
 - `jwt.secret` 与 `crypto.aes-key` 为开发默认值，生产环境必须改为独立密钥并通过环境变量注入；一旦更换 AES 密钥，历史加密凭据将无法解密。
+- `session.export.include-credentials=true` 时，导出 JSON 含服务器密码/私钥**明文**，任何拿到文件的人都可能直接登录目标主机。本地可信环境可用；生产建议设为 `false`，并在前端提示中明确风险。
 - 当前无细粒度 RBAC（`role` 字段已预留但未用于鉴权），无操作审计日志。
 
 **可演进方向**

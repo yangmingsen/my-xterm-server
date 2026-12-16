@@ -24,13 +24,25 @@ CREATE TABLE IF NOT EXISTS t_host_group (
     id          VARCHAR(32)  NOT NULL,
     user_id     VARCHAR(32)  NOT NULL COMMENT '所属用户',
     name        VARCHAR(100) NOT NULL COMMENT '分组名',
+    parent_id   VARCHAR(32)  DEFAULT NULL COMMENT '父分组id，为空表示根文件夹',
     sort_order  INT          DEFAULT 0,
     create_time DATETIME     DEFAULT NULL,
     update_time DATETIME     DEFAULT NULL,
     deleted     TINYINT      DEFAULT 0,
     PRIMARY KEY (id),
-    KEY idx_group_user (user_id)
+    KEY idx_group_user (user_id),
+    KEY idx_group_parent (parent_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='会话分组表';
+
+-- 兼容旧库：t_host_group 已存在但没有 parent_id 时补列（MySQL 5.7 不支持 ADD COLUMN IF NOT EXISTS）
+SET @sql = (SELECT IF(COUNT(*) = 0,
+    'ALTER TABLE t_host_group ADD COLUMN parent_id VARCHAR(32) DEFAULT NULL COMMENT ''父分组id，为空表示根文件夹'' AFTER name',
+    'SELECT 1')
+    FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_SCHEMA = 'my_xterm' AND TABLE_NAME = 't_host_group' AND COLUMN_NAME = 'parent_id');
+PREPARE stmt FROM @sql;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
 
 -- 主机会话表
 CREATE TABLE IF NOT EXISTS t_host (

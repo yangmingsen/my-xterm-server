@@ -1,5 +1,6 @@
 package top.yms.xterm.entity;
 
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -18,6 +19,13 @@ public class HostGroupEntity extends BaseEntity {
     /** 分组名称 */
     private String name;
 
+    /** 父分组 id；为空表示根文件夹 */
+    private String parentId;
+
     /** 排序号 */
     private Integer sortOrder;
+
+    /** 是否为系统内置的「未分组」根文件夹（非数据库字段，由服务层计算） */
+    @TableField(exist = false)
+    private boolean builtin;
 }

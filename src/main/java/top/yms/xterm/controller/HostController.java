@@ -5,8 +5,10 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 import top.yms.xterm.common.R;
 import top.yms.xterm.dto.HostDTO;
+import top.yms.xterm.dto.SessionImportDTO;
 import top.yms.xterm.service.HostService;
 import top.yms.xterm.vo.HostVO;
+import top.yms.xterm.vo.SessionExportVO;
 
 import java.util.List;
 
@@ -34,6 +36,18 @@ public class HostController {
     public R<Void> delete(@PathVariable String id) {
         hostService.deleteHost(id);
         return R.ok();
+    }
+
+    /** 导出某个分组下的会话；groupId 为空表示未分组 */
+    @GetMapping("/export")
+    public R<SessionExportVO> export(@RequestParam(required = false) String groupId) {
+        return R.ok(hostService.exportSessions(groupId));
+    }
+
+    /** 批量导入会话到某个分组；groupId 为空表示未分组 */
+    @PostMapping("/import")
+    public R<Integer> importSessions(@Valid @RequestBody SessionImportDTO dto) {
+        return R.ok(hostService.importSessions(dto));
     }
 
 }

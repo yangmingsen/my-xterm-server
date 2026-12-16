@@ -23,6 +23,13 @@ server:
   port: 8090
   shutdown: graceful
 
+# 会话导入导出配置
+# true  = 导出 JSON 时包含密码/私钥明文，导入后可直接使用（请妥善保管导出文件）
+# false = 只导出会话配置，不导出凭据
+session:
+  export:
+    include-credentials: true
+
 mybatis-plus:
   mapper-locations: classpath*:/mapper/**/*.xml
   configuration:
