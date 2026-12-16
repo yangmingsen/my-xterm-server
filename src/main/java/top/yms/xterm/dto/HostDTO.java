@@ -39,6 +39,12 @@ public class HostDTO {
     private String remark;
     private Integer sortOrder;
 
+    /**
+     * 仅批量导入使用：相对目标文件夹的子目录路径，用 "/" 分隔。
+     * 后端会按此路径在目标文件夹下逐级查找/创建同名子目录；普通保存会话时忽略。
+     */
+    private String folderPath;
+
     /** 是否保留原有凭据（编辑时若密码为空则不覆盖） */
     private Boolean keepCredential;
 }

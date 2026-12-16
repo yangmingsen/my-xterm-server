@@ -83,27 +83,31 @@ public class HostGroupServiceImpl extends ServiceImpl<HostGroupMapper, HostGroup
         Set<String> ids = collectWithDescendants(id, userId);
         String defaultId = GroupUtil.defaultGroupId(userId);
 
-        // 子目录里的会话一并移到「未分组」
-        hostMapper.update(null, Wrappers.<HostEntity>lambdaUpdate()
-                .in(HostEntity::getGroupId, ids)
-                .set(HostEntity::getGroupId, defaultId));
-
         if (GroupUtil.isDefaultGroup(id, userId)) {
-            // 内置「未分组」不允许被真正删除：只清掉子目录并重置自身，保证树根永远存在
+            // 内置「未分组」作为树根必须保留，但删除操作会清空其下全部内容：
+            // 根目录及所有子目录里的会话一并删除，再清掉子目录并重置根为空
+            hostMapper.delete(Wrappers.<HostEntity>lambdaQuery()
+                    .eq(HostEntity::getUserId, userId)
+                    .in(HostEntity::getGroupId, ids));
             Set<String> children = new LinkedHashSet<>(ids);
             children.remove(defaultId);
             if (!children.isEmpty()) {
                 removeByIds(children);
             }
+            // 保留根目录原有名称（老用户「未分组」/ 新用户「用户会话」）
             update(null, Wrappers.<HostGroupEntity>lambdaUpdate()
                     .eq(HostGroupEntity::getId, defaultId)
                     .eq(HostGroupEntity::getUserId, userId)
-                    .set(HostGroupEntity::getName, GroupUtil.DEFAULT_GROUP_NAME)
+                    .set(HostGroupEntity::getName, group.getName())
                     .set(HostGroupEntity::getParentId, null)
                     .set(HostGroupEntity::getSortOrder, -1));
             return;
         }
 
+        // 普通分组：组内（含子目录）会话移到「未分组」，避免误删会话
+        hostMapper.update(null, Wrappers.<HostEntity>lambdaUpdate()
+                .in(HostEntity::getGroupId, ids)
+                .set(HostEntity::getGroupId, defaultId));
         removeByIds(ids);
     }
 

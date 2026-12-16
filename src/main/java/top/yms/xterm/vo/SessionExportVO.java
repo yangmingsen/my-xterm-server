@@ -12,7 +12,8 @@ import java.util.List;
 public class SessionExportVO {
 
     private String type = "my-xterm-sessions";
-    private Integer version = 1;
+    /** v2 起每条会话带 folderPath，可在导入时还原文件夹层级；v1 文件仍可导入（全部平铺） */
+    private Integer version = 2;
     private LocalDateTime exportedAt = LocalDateTime.now();
     private String groupName;
 
@@ -21,6 +22,9 @@ public class SessionExportVO {
 
     /** 风险/格式提示 */
     private String note;
+
+    /** 导出根下所有子文件夹的相对路径（含空文件夹），用于导入时还原目录结构 */
+    private List<String> folders;
 
     private List<HostExportVO> sessions;
 }

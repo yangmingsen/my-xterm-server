@@ -115,7 +115,7 @@ erDiagram
 ```
 
 - 建表脚本：`src/main/resources/schema.sql`，由 `spring.sql.init.mode=always` 在启动时执行（`CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS`，幂等）。旧库通过 `INFORMATION_SCHEMA` 判断后 `ALTER TABLE ADD COLUMN parent_id` 迁移（MySQL 5.7 无 `ADD COLUMN IF NOT EXISTS`）。
-- `t_host_group.parent_id` 形成文件夹树；`DataInitializer` 为每个用户初始化固定 id `ungrouped_<userId>` 的真实「未分组」根文件夹，并把历史 `group_id IS NULL` 的会话迁移进去。内置根目录可重命名；若被删除，服务端只清空其子目录并自动重置为「未分组」，不会让树根消失。
+- `t_host_group.parent_id` 形成文件夹树；每个用户有固定 id `ungrouped_<userId>` 的真实内置根文件夹，由 `DefaultGroupInitializer` 统一初始化（启动时为已有用户补齐并把历史 `group_id IS NULL` 的会话迁移进去，注册时为新用户立即创建）。命名：老用户沿用「未分组」，新注册用户为「用户会话」；内置根目录可重命名，删除时服务端清空其下**所有会话及子目录**并保留根目录原有名称，不会让树根消失。
 - 唯一键 `uk_user_username (username, deleted)` 配合逻辑删除：删除后 `deleted=1` 释放账号名，未被删除的账号名保持唯一。
 - 索引：`idx_group_user(user_id)`、`idx_group_parent(parent_id)`、`idx_host_user(user_id)`、`idx_host_group(group_id)` 支撑按用户/文件夹过滤。
 - `MyMetaObjectHandler` 自动填充 `createTime` / `updateTime` / `deleted`；MyBatis-Plus 全局配置 `map-underscore-to-camel-case: true`。
@@ -181,8 +181,10 @@ WebSocket 连接不经过 MVC 拦截器，因此单独实现 `AuthHandshakeInter
 - 写入：`HostServiceImpl.saveHost` 接收 `HostDTO` 明文 → 加密入库；编辑时 `keepCredential=true` 表示保留原凭据（明文留空则不覆盖）。
 - 读取：`HostVO` **不返回任何密文或明文**，仅带 `hasPassword` / `hasPrivateKey` 布尔标记，供前端显示「已配置」。
 - 使用：`SshSessionManager.open` 时才解密，解密后仅存在于内存并立即用于建立连接。
-- 导入导出：`GET /api/hosts/export` 是特权出口，由 `session.export.include-credentials` 控制是否把 `password` / `privateKey` / `passphrase` **解密成明文写入 JSON**。默认为 `true`（方便导出后直接再导入，适合本地可信环境），可在 `application.yml` 改为 `false` 只导出会话配置。
-- 导入：`POST /api/hosts/import` 接收明文凭据（来自上述 JSON 或用户自写 JSON），服务端按同样的 AES-GCM 流程加密入库；目标分组强制取自请求顶层 `groupId`，忽略会话自身的 `id` / `groupId`，防止越权写入。
+- 导出结构：`GET /api/hosts/export?groupId=` 导出该文件夹**及其所有子文件夹**下的会话，根节点含 `type` / `version`(=2) / `groupName` / `includeCredentials` / `note` / `folders`。`folders` 是导出根下所有子文件夹的相对路径（含没有任何会话的空文件夹），每条会话带 `folderPath`（相对导出根的路径，`/` 分隔；根目录会话为 `""`），两者共同用于导入时还原层级。`remark` 与凭据字段的空值统一导出为空串，避免 JSON 中出现 `null`。
+- 明文凭据：`session.export.include-credentials` 控制是否把 `password` / `privateKey` / `passphrase` **解密成明文写入 JSON**。默认为 `true`（方便导出后直接再导入，适合本地可信环境），可在 `application.yml` 改为 `false` 只导出会话配置。
+- 导入层级：`POST /api/hosts/import` 先按 `folders` 重建文件夹结构（含空文件夹），再按每条会话的 `folderPath` 逐级查找/创建同名子目录并落库会话（最多 20 层，路径段会清洗 `.` / `..` / 分隔符并限长）。`sessions` 允许为空，以支持只导入文件夹结构。`groupId` 为空表示从空白区域导入到树根：路径段挂在用户文件夹树顶层，无路径的会话进入内置「未分组」；`groupId` 非空表示右键某文件夹导入：路径段挂在该文件夹之下。`version: 1` 的旧 JSON 无 `folderPath`/`folders`，全部平铺到目标位置。
+- 导入安全：目标根分组强制取自请求顶层 `groupId`，忽略会话自身的 `id` / `groupId`；子目录一律挂在目标根之下，防止越权写入。明文凭据按同样的 AES-GCM 流程重新加密入库。
 
 ---
 
@@ -317,11 +319,11 @@ sequenceDiagram
 | 会话 | GET | `/api/hosts` | 列出我的会话（VO，无明文凭据） |
 | 会话 | POST | `/api/hosts` | 新建/编辑会话（凭据加密入库） |
 | 会话 | DELETE | `/api/hosts/{id}` | 删除会话（逻辑删除） |
-| 会话 | GET | `/api/hosts/export?groupId=` | 导出分组会话 JSON；是否含凭据明文由配置控制 |
-| 会话 | POST | `/api/hosts/import` | 批量导入会话到指定分组，返回成功条数 |
+| 会话 | GET | `/api/hosts/export?groupId=` | 导出分组(含子目录)会话 JSON，带 folderPath；是否含凭据明文由配置控制 |
+| 会话 | POST | `/api/hosts/import` | 批量导入会话，按 folderPath 重建子目录，返回成功条数 |
 | 分组 | GET | `/api/groups` | 列出我的分组 |
 | 分组 | POST | `/api/groups` | 新建/编辑文件夹（支持 `parentId`） |
-| 分组 | DELETE | `/api/groups/{id}` | 删除文件夹及子目录（会话转为未分组） |
+| 分组 | DELETE | `/api/groups/{id}` | 删除普通文件夹及子目录（会话转为未分组）；删除内置根目录则清空其下所有会话和子目录 |
 | SFTP | 见第 7 节 | `/api/sftp/**` | 文件管理 |
 | 终端 | WS | `/ws/terminal?token=` | 见第 6.6 节 |
 
@@ -337,6 +339,7 @@ top.yms.xterm
 ├── common/        R.java           统一响应
 ├── config/        MybatisPlusConfig / WebConfig(CORS+拦截器) / WebSocketConfig
 │                  MyMetaObjectHandler(字段填充) / DataInitializer(默认账号)
+├── service/       DefaultGroupInitializer(为新用户分配内置根目录：老用户「未分组」/新用户「用户会话」)
 │                  SessionExportProperties(会话导出是否含明文凭据)
 ├── controller/    Auth / Host / Group / File(SFTP)
 ├── dto/           Login / Register / Host / Group / SessionImport 请求对象

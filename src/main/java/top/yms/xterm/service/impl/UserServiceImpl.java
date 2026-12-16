@@ -11,7 +11,9 @@ import top.yms.xterm.dto.RegisterDTO;
 import top.yms.xterm.entity.UserEntity;
 import top.yms.xterm.exception.BusinessException;
 import top.yms.xterm.mapper.UserMapper;
+import top.yms.xterm.service.DefaultGroupInitializer;
 import top.yms.xterm.service.UserService;
+import top.yms.xterm.util.GroupUtil;
 import top.yms.xterm.util.JwtUtil;
 
 import java.time.LocalDateTime;
@@ -23,6 +25,7 @@ import java.util.Map;
 public class UserServiceImpl extends ServiceImpl<UserMapper, UserEntity> implements UserService {
 
     private final JwtUtil jwtUtil;
+    private final DefaultGroupInitializer defaultGroupInitializer;
     private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
 
     @Override
@@ -41,6 +44,8 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, UserEntity> impleme
         user.setStatus(1);
         user.setRole("user");
         save(user);
+        // 新用户分配内置根目录「用户会话」，否则无法正常建会话/分组
+        defaultGroupInitializer.ensureDefaultGroup(user.getId(), GroupUtil.USER_SESSIONS_GROUP_NAME);
         return buildAuthResult(user);
     }
 

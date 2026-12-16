@@ -1,7 +1,6 @@
 package top.yms.xterm.dto;
 
 import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotEmpty;
 import lombok.Data;
 
 import java.util.List;
@@ -18,7 +17,10 @@ public class SessionImportDTO {
      */
     private String groupId;
 
+    /** 可选：要一并重建的子文件夹相对路径（含空文件夹） */
+    private List<String> folders;
+
+    /** 会话列表；允许为空（当 JSON 只包含空文件夹结构时） */
     @Valid
-    @NotEmpty(message = "导入的会话列表不能为空")
     private List<HostDTO> sessions;
 }

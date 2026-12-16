@@ -9,6 +9,13 @@ import lombok.Data;
 @Data
 public class HostExportVO {
 
+    /**
+     * 该会话相对导出根文件夹的路径，用 "/" 分隔。
+     * 根文件夹自身的会话为空字符串；子目录会话如 "生产环境/Web 服务器"。
+     * 导入时据此在目标文件夹下重建相同的目录层级。
+     */
+    private String folderPath = "";
+
     private String name;
     private String host;
     private Integer port;

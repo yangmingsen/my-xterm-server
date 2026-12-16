@@ -7,6 +7,9 @@ public final class GroupUtil {
 
     public static final String DEFAULT_GROUP_NAME = "未分组";
 
+    /** 新注册用户内置根目录的默认名称 */
+    public static final String USER_SESSIONS_GROUP_NAME = "用户会话";
+
     private GroupUtil() {
     }
 
