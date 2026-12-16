@@ -211,7 +211,9 @@ WebSocket 连接不经过 MVC 拦截器，因此单独实现 `AuthHandshakeInter
 
 ### 6.4 窗口缩放（resize）
 
-SSHJ 0.39 未暴露公共的 PTY resize API。实现上通过反射调用 `SessionChannel.requestWindowChange(cols, rows, 0, 0)`；反射失败时仅记录 debug 日志，不影响终端使用。前端在容器尺寸变化（`ResizeObserver` / `window.resize`）时计算行列并发送 `resize` 消息。
+调用 `SessionChannel.changeWindowDimensions(cols, rows, 0, 0)`（SSHJ 0.39 的公共 API，按 SSH `window-change` 协议顺序写入列数/行数/像素宽/像素高）通知服务端 PTY 更新尺寸。
+
+> **重要教训**：早期实现误用反射去调一个并不存在的 `requestWindowChange` 方法，反射异常被 catch 吞掉，导致 resize 从未真正生效——PTY 一直停留在 `allocateDefaultPTY()` 的默认 24×80。后果是 `less`、`vim` 这类全屏程序只按 24 行渲染，占用终端左上角一小块，下方大片空白。修复后经 `stty size` 实测：发送 `cols=100 rows=40` 返回 `40 100`，vim 进入 alternate screen 后绘制到第 40 行，全屏铺满正常。前端在容器尺寸变化（`ResizeObserver` / `window.resize`）时计算行列并发送 `resize` 消息。
 
 ### 6.5 会话生命周期与在线状态
 
@@ -270,7 +272,7 @@ sequenceDiagram
     WS->>T: write(bytes)
     T->>LH: shell 输入
     FE->>WS: resize(cols,rows)
-    WS->>T: 反射 requestWindowChange
+    WS->>T: changeWindowDimensions(cols,rows)
     FE->>WS: WS close
     WS->>M: close(terminalId,userId)
     M->>T: close() 释放资源
@@ -348,7 +350,7 @@ top.yms.xterm
 
 1. **端口被环境变量覆盖**：环境注入了 `SERVER__PORT=60030`，Spring Boot 宽松绑定会映射为 `server.port`，覆盖配置文件的 8090。命令行启动必须显式带 `--server.port=18090`（优先级最高）；或在 IDEA Run Configuration 中配置。
 2. **MyBatis-Plus 3.5.9 兼容问题**：3.5.9 将 `PaginationInnerInterceptor` 拆分到 `mybatis-plus-jsqlparser` 模块，boot3 starter 未默认携带。降级到 **3.5.7**，分页拦截器仍在 `extension` 包，结构稳定。
-3. **SSHJ 0.39 API 差异**：`loadKeys` 只接受文件路径，不支持 PEM 字符串——改用 `OpenSSHKeyFile` / `PKCS8KeyFile` 的 `init(Reader, PasswordFinder)`；`SFTPClient.get/put` 不接受流——改用 `RemoteFile.read/write` 循环；无公共 resize API——反射调用 `requestWindowChange`。
+3. **SSHJ 0.39 API 差异**：`loadKeys` 只接受文件路径，不支持 PEM 字符串——改用 `OpenSSHKeyFile` / `PKCS8KeyFile` 的 `init(Reader, PasswordFinder)`；`SFTPClient.get/put` 不接受流——改用 `RemoteFile.read/write` 循环；resize 用公共方法 `SessionChannel.changeWindowDimensions(cols, rows, 0, 0)`（早期误用反射调不存在的 `requestWindowChange`，异常被吞导致全屏程序布局错误，见 6.4）。
 4. **WS 链路 UserContext 为空**：WS 不经过 MVC 拦截器，导致用户隔离校验失败。增加 `getMyHost(hostId, userId)` 重载，WS 显式传 userId（见 4.4）。
 5. **部分 SSH 服务器拒绝 env 请求**：`setEnvVar("LANG"/"TERM")` 抛 `chanreq for env ... failed`，导致连接中断。包裹 try-catch 容错。
 6. **Maven `.part.lock` 残留**：依赖下载中断会留下锁文件导致访问被拒，清理 `~/.m2/repository` 下的 `*.part.lock` / `*.part` 后恢复。

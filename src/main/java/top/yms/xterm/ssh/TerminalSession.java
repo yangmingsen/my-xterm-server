@@ -15,7 +15,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringReader;
-import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -101,20 +100,19 @@ public class TerminalSession {
     }
 
     /**
-     * 调整 PTY 窗口大小。SSHJ 0.39 未暴露公共 API，通过反射调用
-     * SessionChannel.requestWindowChange(cols, rows, 0, 0)。
+     * 调整 PTY 窗口大小。
+     * SSHJ 0.39 的公共 API 是 SessionChannel.changeWindowDimensions(cols, rows, widthPx, heightPx)，
+     * 按 SSH window-change 协议顺序写入 width(列)/height(行)。
+     * 注意：less/vim 等全屏程序依赖此尺寸布局，必须真正生效，否则只占终端左上角一小块。
      */
     public void resize(int cols, int rows) {
         if (closed.get()) return;
         try {
-            if (session instanceof SessionChannel) {
-                Method m = SessionChannel.class.getDeclaredMethod(
-                        "requestWindowChange", int.class, int.class, int.class, int.class);
-                m.setAccessible(true);
-                m.invoke(session, cols, rows, 0, 0);
+            if (session instanceof SessionChannel sc) {
+                sc.changeWindowDimensions(cols, rows, 0, 0);
             }
         } catch (Exception e) {
-            log.debug("resize PTY 失败(可忽略): {}", e.getMessage());
+            log.warn("resize PTY 失败: cols={} rows={} err={}", cols, rows, e.getMessage());
         }
     }
 

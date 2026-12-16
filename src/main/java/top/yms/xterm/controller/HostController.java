@@ -35,4 +35,5 @@ public class HostController {
         hostService.deleteHost(id);
         return R.ok();
     }
+
 }
