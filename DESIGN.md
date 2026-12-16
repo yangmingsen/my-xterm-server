@@ -185,6 +185,7 @@ WebSocket 连接不经过 MVC 拦截器，因此单独实现 `AuthHandshakeInter
 - 明文凭据：`session.export.include-credentials` 控制是否把 `password` / `privateKey` / `passphrase` **解密成明文写入 JSON**。默认为 `true`（方便导出后直接再导入，适合本地可信环境），可在 `application.yml` 改为 `false` 只导出会话配置。
 - 导入层级：`POST /api/hosts/import` 先按 `folders` 重建文件夹结构（含空文件夹），再按每条会话的 `folderPath` 逐级查找/创建同名子目录并落库会话（最多 20 层，路径段会清洗 `.` / `..` / 分隔符并限长）。`sessions` 允许为空，以支持只导入文件夹结构。`groupId` 为空表示从空白区域导入到树根：路径段挂在用户文件夹树顶层，无路径的会话进入内置「未分组」；`groupId` 非空表示右键某文件夹导入：路径段挂在该文件夹之下。`version: 1` 的旧 JSON 无 `folderPath`/`folders`，全部平铺到目标位置。
 - 导入安全：目标根分组强制取自请求顶层 `groupId`，忽略会话自身的 `id` / `groupId`；子目录一律挂在目标根之下，防止越权写入。明文凭据按同样的 AES-GCM 流程重新加密入库。
+- 拖拽移动：会话移动 `POST /hosts/{id}/move?groupId=` 只更新 `group_id`，**不触碰凭据**（区别于 `save` 会重设凭据），目标文件夹归属当前用户才允许，否则 404。文件夹移动 `POST /groups/{id}/move?parentId=` 复用 `validateParent` 做归属校验与成环校验（禁止移入自身/子孙，400），并禁止移动内置根目录（400）；`parentId` 为空=移到树根。前端拖拽会先做同样的成环前置拦截，后端校验兜底。
 
 ---
 
@@ -319,11 +320,13 @@ sequenceDiagram
 | 会话 | GET | `/api/hosts` | 列出我的会话（VO，无明文凭据） |
 | 会话 | POST | `/api/hosts` | 新建/编辑会话（凭据加密入库） |
 | 会话 | DELETE | `/api/hosts/{id}` | 删除会话（逻辑删除） |
+| 会话 | POST | `/api/hosts/{id}/move?groupId=` | 拖拽移动会话到文件夹（只改 `group_id`，不动凭据；`groupId` 为空=内置根目录） |
 | 会话 | GET | `/api/hosts/export?groupId=` | 导出分组(含子目录)会话 JSON，带 folderPath；是否含凭据明文由配置控制 |
 | 会话 | POST | `/api/hosts/import` | 批量导入会话，按 folderPath 重建子目录，返回成功条数 |
 | 分组 | GET | `/api/groups` | 列出我的分组 |
 | 分组 | POST | `/api/groups` | 新建/编辑文件夹（支持 `parentId`） |
 | 分组 | DELETE | `/api/groups/{id}` | 删除普通文件夹及子目录（会话转为未分组）；删除内置根目录则清空其下所有会话和子目录 |
+| 分组 | POST | `/api/groups/{id}/move?parentId=` | 拖拽移动文件夹到新父目录（`parentId` 为空=树根）；内置根目录不可移动，禁止移入自身/子孙（成环校验） |
 | SFTP | 见第 7 节 | `/api/sftp/**` | 文件管理 |
 | 终端 | WS | `/ws/terminal?token=` | 见第 6.6 节 |
 

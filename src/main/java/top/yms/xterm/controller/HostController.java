@@ -38,6 +38,13 @@ public class HostController {
         return R.ok();
     }
 
+    /** 移动会话到目标文件夹（拖拽用），groupId 为空表示内置根目录 */
+    @PostMapping("/{id}/move")
+    public R<Void> move(@PathVariable String id, @RequestParam(required = false) String groupId) {
+        hostService.moveHost(id, groupId);
+        return R.ok();
+    }
+
     /** 导出某个分组下的会话；groupId 为空表示未分组 */
     @GetMapping("/export")
     public R<SessionExportVO> export(@RequestParam(required = false) String groupId) {

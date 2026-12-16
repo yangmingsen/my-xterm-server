@@ -13,4 +13,7 @@ public interface HostGroupService extends IService<HostGroupEntity> {
     HostGroupEntity saveGroup(GroupDTO dto);
 
     void deleteGroup(String id);
+
+    /** 移动文件夹到目标父目录下（拖拽用），parentId 为空表示移到树根 */
+    void moveGroup(String id, String parentId);
 }

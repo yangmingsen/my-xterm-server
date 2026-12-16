@@ -99,6 +99,18 @@ public class HostServiceImpl extends ServiceImpl<HostMapper, HostEntity> impleme
     }
 
     @Override
+    public void moveHost(String id, String groupId) {
+        HostEntity entity = getMyHost(id);
+        if (entity == null) {
+            throw new BusinessException(404, "会话不存在");
+        }
+        // 校验目标文件夹归属；空 groupId 归一到内置根
+        HostGroupEntity group = getMyGroup(groupId);
+        entity.setGroupId(group.getId());
+        updateById(entity);
+    }
+
+    @Override
     public SessionExportVO exportSessions(String groupId) {
         String userId = UserContext.getUserId();
         HostGroupEntity group = getMyGroup(groupId);

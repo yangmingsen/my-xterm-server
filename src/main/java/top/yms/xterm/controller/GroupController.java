@@ -35,4 +35,11 @@ public class GroupController {
         groupService.deleteGroup(id);
         return R.ok();
     }
+
+    /** 移动文件夹到目标父目录下（拖拽用），parentId 为空表示移到树根 */
+    @PostMapping("/{id}/move")
+    public R<Void> move(@PathVariable String id, @RequestParam(required = false) String parentId) {
+        groupService.moveGroup(id, parentId);
+        return R.ok();
+    }
 }

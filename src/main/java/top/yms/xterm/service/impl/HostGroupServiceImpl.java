@@ -111,6 +111,27 @@ public class HostGroupServiceImpl extends ServiceImpl<HostGroupMapper, HostGroup
         removeByIds(ids);
     }
 
+    @Override
+    public void moveGroup(String id, String parentId) {
+        String userId = UserContext.getUserId();
+        HostGroupEntity group = getOne(Wrappers.<HostGroupEntity>lambdaQuery()
+                .eq(HostGroupEntity::getId, id)
+                .eq(HostGroupEntity::getUserId, userId));
+        if (group == null) {
+            throw new BusinessException(404, "分组不存在");
+        }
+        // 内置根目录是树根，不能被移动（也不允许移到自己/后代下面）
+        if (GroupUtil.isDefaultGroup(id, userId)) {
+            throw new BusinessException(400, "内置根目录不能移动");
+        }
+        String normalized = normalizeParentId(parentId);
+        validateParent(normalized, id, userId);
+        update(null, Wrappers.<HostGroupEntity>lambdaUpdate()
+                .eq(HostGroupEntity::getId, id)
+                .eq(HostGroupEntity::getUserId, userId)
+                .set(HostGroupEntity::getParentId, normalized));
+    }
+
     private String normalizeParentId(String parentId) {
         return StringUtils.hasText(parentId) ? parentId : null;
     }

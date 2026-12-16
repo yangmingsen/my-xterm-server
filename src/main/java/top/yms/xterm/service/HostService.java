@@ -20,6 +20,9 @@ public interface HostService extends IService<HostEntity> {
     /** 删除会话（校验归属） */
     void deleteHost(String id);
 
+    /** 移动会话到目标文件夹（只改归属，不动凭据） */
+    void moveHost(String id, String groupId);
+
     /** 导出指定分组下的会话；groupId 为空表示未分组 */
     SessionExportVO exportSessions(String groupId);
 
