@@ -199,8 +199,9 @@ WebSocket 连接不经过 MVC 拦截器，因此单独实现 `AuthHandshakeInter
 3. 认证：
    - 密码：`client.authPassword(username, credential)`。
    - 私钥：根据 PEM 内容判断 `OPENSSH PRIVATE KEY` → `OpenSSHKeyFile`，否则 `PKCS8KeyFile`；用 `init(Reader, PasswordFinder)` 从字符串加载（`PasswordUtils.createOneOff`），支持口令。
-4. `session.allocateDefaultPTY()` 分配伪终端。
-5. 设置 `LANG` / `TERM=xterm-256color`：SSHJ 的 `env` 请求在部分服务器（如 OpenSSH 8.0）会被拒绝，已用 try-catch 包裹，**失败不影响连接**（这是实测踩坑点）。
+4. **分配伪终端（关键）**：`((SessionChannel) session).allocatePTY("xterm-256color", 80, 24, 0, 0, emptyMap())`。
+   > **踩坑**：不要用 `allocateDefaultPTY()`——SSHJ 0.39 内部硬编码 `TERM=vt100`。`less`/`vim` 依据 TERM 决定是否进入备用屏（smcup/1049h），vt100 下不进备用屏，退出后内容残留在主屏，不像 MobaXterm 那样"退出即清屏"。必须显式用 `allocatePTY` 指定 `xterm-256color`。TERM 放在 pty-req 里指定，不受服务器对 env 请求的拒绝影响。
+5. 设置 `LANG`：SSHJ 的 `env` 请求在部分服务器（如 OpenSSH 8.0）会被拒绝，已用 try-catch 包裹，**失败不影响连接**。TERM 不再通过 env 设置（见第 4 步）。
 6. `session.startShell()` 启动交互 shell。
 
 ### 6.3 读循环与写
@@ -352,7 +353,8 @@ top.yms.xterm
 2. **MyBatis-Plus 3.5.9 兼容问题**：3.5.9 将 `PaginationInnerInterceptor` 拆分到 `mybatis-plus-jsqlparser` 模块，boot3 starter 未默认携带。降级到 **3.5.7**，分页拦截器仍在 `extension` 包，结构稳定。
 3. **SSHJ 0.39 API 差异**：`loadKeys` 只接受文件路径，不支持 PEM 字符串——改用 `OpenSSHKeyFile` / `PKCS8KeyFile` 的 `init(Reader, PasswordFinder)`；`SFTPClient.get/put` 不接受流——改用 `RemoteFile.read/write` 循环；resize 用公共方法 `SessionChannel.changeWindowDimensions(cols, rows, 0, 0)`（早期误用反射调不存在的 `requestWindowChange`，异常被吞导致全屏程序布局错误，见 6.4）。
 4. **WS 链路 UserContext 为空**：WS 不经过 MVC 拦截器，导致用户隔离校验失败。增加 `getMyHost(hostId, userId)` 重载，WS 显式传 userId（见 4.4）。
-5. **部分 SSH 服务器拒绝 env 请求**：`setEnvVar("LANG"/"TERM")` 抛 `chanreq for env ... failed`，导致连接中断。包裹 try-catch 容错。
+5. **部分 SSH 服务器拒绝 env 请求**：`setEnvVar("LANG")` 抛 `chanreq for env ... failed`，包裹 try-catch 容错；TERM 改由 `allocatePTY` 在 pty-req 阶段指定，避开 env 限制。
+6. **`allocateDefaultPTY()` 用 vt100**：导致 less/vim 不进备用屏、退出不清屏（详见 6.2 第 4 步）。改用 `allocatePTY("xterm-256color", ...)` 解决。实测 `$TERM=xterm-256color`，less 进入 1049h、退出 1049l，退出即清屏。
 6. **Maven `.part.lock` 残留**：依赖下载中断会留下锁文件导致访问被拒，清理 `~/.m2/repository` 下的 `*.part.lock` / `*.part` 后恢复。
 
 ---

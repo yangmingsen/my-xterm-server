@@ -1,6 +1,7 @@
 package top.yms.xterm.ssh;
 
 import net.schmizz.sshj.SSHClient;
+import net.schmizz.sshj.connection.channel.direct.PTYMode;
 import net.schmizz.sshj.connection.channel.direct.Session;
 import net.schmizz.sshj.connection.channel.direct.SessionChannel;
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier;
@@ -16,6 +17,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -65,11 +67,13 @@ public class TerminalSession {
             }
 
             Session session = client.startSession();
-            session.allocateDefaultPTY();
+            // 必须用 xterm-256color 建 PTY：SSHJ 的 allocateDefaultPTY() 用的是 vt100，
+            // 而 less/vim 依据 TERM 决定是否进入备用屏(smcup/1049h)。vt100 下不进备用屏，
+            // 退出后内容残留在主屏；xterm-256color 才能像 MobaXterm 那样退出即清屏。
+            // TERM 放在 pty-req 里指定，不受部分服务器对 env 请求的拒绝影响。
+            ((SessionChannel) session).allocatePTY("xterm-256color", 80, 24, 0, 0, Collections.<PTYMode, Integer>emptyMap());
             String enc = (encoding == null || encoding.isBlank()) ? "UTF-8" : encoding;
-            // env 请求部分服务器会拒绝，失败不影响连接，忽略即可
             try { session.setEnvVar("LANG", enc.toUpperCase().contains("UTF") ? "en_US.UTF-8" : enc); } catch (Exception ignored) {}
-            try { session.setEnvVar("TERM", "xterm-256color"); } catch (Exception ignored) {}
             Session.Shell shell = session.startShell();
             return new TerminalSession(client, session, shell);
         } catch (IOException e) {
