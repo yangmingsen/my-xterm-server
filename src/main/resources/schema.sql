@@ -1,0 +1,58 @@
+-- my-xterm-server 数据库表结构 (MySQL 5.7)
+CREATE DATABASE IF NOT EXISTS my_xterm DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+USE my_xterm;
+
+-- 用户表
+CREATE TABLE IF NOT EXISTS t_user (
+    id            VARCHAR(32)  NOT NULL COMMENT '主键',
+    username      VARCHAR(64)  NOT NULL COMMENT '登录账号',
+    password      VARCHAR(100) NOT NULL COMMENT 'BCrypt密码',
+    nickname      VARCHAR(64)  DEFAULT NULL COMMENT '昵称',
+    avatar        VARCHAR(255) DEFAULT NULL COMMENT '头像',
+    status        TINYINT      DEFAULT 1 COMMENT '1启用 0禁用',
+    role          VARCHAR(20)  DEFAULT 'user' COMMENT 'admin/user',
+    last_login_time DATETIME   DEFAULT NULL,
+    create_time   DATETIME     DEFAULT NULL,
+    update_time   DATETIME     DEFAULT NULL,
+    deleted       TINYINT      DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_user_username (username, deleted)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户表';
+
+-- 会话分组表
+CREATE TABLE IF NOT EXISTS t_host_group (
+    id          VARCHAR(32)  NOT NULL,
+    user_id     VARCHAR(32)  NOT NULL COMMENT '所属用户',
+    name        VARCHAR(100) NOT NULL COMMENT '分组名',
+    sort_order  INT          DEFAULT 0,
+    create_time DATETIME     DEFAULT NULL,
+    update_time DATETIME     DEFAULT NULL,
+    deleted     TINYINT      DEFAULT 0,
+    PRIMARY KEY (id),
+    KEY idx_group_user (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='会话分组表';
+
+-- 主机会话表
+CREATE TABLE IF NOT EXISTS t_host (
+    id              VARCHAR(32)  NOT NULL,
+    user_id         VARCHAR(32)  NOT NULL COMMENT '所属用户',
+    group_id        VARCHAR(32)  DEFAULT NULL COMMENT '分组',
+    name            VARCHAR(100) NOT NULL COMMENT '会话名',
+    host            VARCHAR(255) NOT NULL COMMENT '主机地址',
+    port            INT          DEFAULT 22,
+    username        VARCHAR(100) NOT NULL COMMENT 'SSH用户名',
+    auth_type       VARCHAR(20)  DEFAULT 'password' COMMENT 'password/key',
+    password_enc    VARCHAR(512) DEFAULT NULL COMMENT 'AES加密密码',
+    private_key_enc TEXT         DEFAULT NULL COMMENT 'AES加密私钥',
+    passphrase_enc  VARCHAR(512) DEFAULT NULL COMMENT 'AES加密口令',
+    encoding        VARCHAR(20)  DEFAULT 'UTF-8',
+    color           VARCHAR(20)  DEFAULT NULL,
+    remark          VARCHAR(255) DEFAULT NULL,
+    sort_order      INT          DEFAULT 0,
+    create_time     DATETIME     DEFAULT NULL,
+    update_time     DATETIME     DEFAULT NULL,
+    deleted         TINYINT      DEFAULT 0,
+    PRIMARY KEY (id),
+    KEY idx_host_user (user_id),
+    KEY idx_host_group (group_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='SSH主机会话表';

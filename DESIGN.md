@@ -1,0 +1,384 @@
+# MyXterm Server 设计及实现文档
+
+> Web SSH 远程终端后端。目标是把 MobaXterm 一类的桌面远程运维工具 Web 化：浏览器负责界面与终端渲染，后端负责 SSH/SFTP 协议网关、多用户认证与数据持久化。
+>
+> 项目路径：`D:\Project\personal\Java\my-xterm-server`　｜　配套前端：`D:\Project\personal\Vue\my-xterm-view`
+>
+> 启动与命令速查见 [README.md](./README.md)，本文聚焦**设计思路与具体实现**。
+
+---
+
+## 1. 技术选型
+
+| 领域 | 选型 | 版本 | 选用理由 |
+|---|---|---|---|
+| 语言 | Java | 21 | 虚拟线程（`Thread.ofVirtual()`）天然适配「每个 SSH 会话一个阻塞读循环」的长连接模型，单机可支撑大量并发会话 |
+| 框架 | Spring Boot | 3.4.6 | 新版 WebSocket/Jakarta 生态，与 Java 21 匹配 |
+| ORM | MyBatis-Plus | 3.5.7 | 沿用参考工程 `task-view-server` 的分层风格；3.5.9 把分页拦截器拆到独立模块，故固定 3.5.7 |
+| 数据库 | MySQL | 5.7 | 用户本机环境；库 `my_xterm`，`utf8mb4` / `utf8mb4_unicode_ci` |
+| 缓存 | Redis | 6.2 | `localhost:6379` 密码 `redis123456`，使用 **DB6** 记录在线会话，其余库保持空闲 |
+| SSH/SFTP | SSHJ | 0.39.0 | API 相对简洁；支持密码/私钥认证、交互式 shell、SFTP |
+| 认证 | jjwt | 0.12.6 | JWT 签发与校验（新 API：`Jwts.builder()` / `parser().verifyWith()`） |
+| 密码哈希 | spring-security-crypto (BCrypt) | 随 Boot 管理 | 只引入 crypto 模块，不引入整套 Spring Security |
+| 凭据加密 | JDK AES-GCM | — | 密码/私钥/口令以 AES-256-GCM 加密后入库 |
+| 构建 | Maven | 3.6.3（IDEA 自带） | `JAVA_HOME` 需指向 `D:\usr\local\jdk-21.0.6` |
+
+---
+
+## 2. 总体架构
+
+浏览器无法直接发起原始 TCP/SSH 连接，因此后端必须常驻，充当协议网关。整体分为五层：
+
+```mermaid
+flowchart TB
+    subgraph FE["浏览器 (Vue 3)"]
+        UI["登录页 / 会话树 / 多标签终端 / SFTP 面板"]
+        XT["xterm.js 终端渲染"]
+    end
+
+    subgraph BE["Spring Boot 后端"]
+        direction TB
+        HTTP["REST 控制器层<br/>/api/auth · /api/hosts · /api/groups · /api/sftp"]
+        ITC["AuthInterceptor<br/>JWT 校验 → UserContext"]
+        WS["TerminalWebSocketHandler<br/>/ws/terminal"]
+        SVC["Service 业务层<br/>用户 / 会话 / 分组 / SFTP"]
+        SSH["SSH 网关层<br/>SshSessionManager · TerminalSession · SftpService"]
+    end
+
+    DB[("MySQL 5.7<br/>t_user / t_host_group / t_host")]
+    RDS[("Redis DB6<br/>在线会话状态")]
+    SRV["目标 Linux 服务器<br/>SSH :22 / SFTP"]
+
+    UI -->|"HTTPS REST"| HTTP
+    XT <-->|"WebSocket (base64 字节流)"| WS
+    HTTP --> ITC --> SVC
+    WS -->|"握手校验 token"| SVC
+    SVC --> SSH
+    SVC --> DB
+    SSH --> RDS
+    SSH <-->|"SSHJ"| SRV
+```
+
+**关键设计决策**
+
+1. **REST 与 WebSocket 分工**：会话/分组/文件管理等「请求-响应」型操作走 REST；终端 I/O 这种持续双向字节流走 WebSocket。
+2. **多用户从头设计**：所有业务表带 `user_id`，所有查询强制按当前用户过滤，避免后期补丁式改造。
+3. **认证双通道**：HTTP 请求由拦截器统一鉴权；WebSocket 握手阶段单独校验 token（WS 不经过 MVC 拦截器）。
+4. **虚拟线程读循环**：SSH shell 的输出读取是阻塞 I/O，用虚拟线程避免占用平台线程。
+
+---
+
+## 3. 数据模型
+
+三张表，均含 `id`（雪花 ID，`VARCHAR(32)`）、`create_time`、`update_time`、`deleted`（逻辑删除）公共字段（见 `BaseEntity`）。
+
+```mermaid
+erDiagram
+    t_user ||--o{ t_host_group : owns
+    t_user ||--o{ t_host : owns
+    t_host_group ||--o| t_host : groups
+
+    t_user {
+        varchar id PK
+        varchar username UK "登录账号, (username,deleted) 唯一"
+        varchar password "BCrypt 哈希"
+        varchar nickname
+        tinyint status "1启用 0禁用"
+        varchar role "admin/user"
+        datetime last_login_time
+    }
+    t_host_group {
+        varchar id PK
+        varchar user_id FK "所属用户"
+        varchar name "分组名"
+        int sort_order
+    }
+    t_host {
+        varchar id PK
+        varchar user_id FK "所属用户"
+        varchar group_id FK "可空=未分组"
+        varchar name "会话名"
+        varchar host
+        int port "默认22"
+        varchar username "SSH用户名"
+        varchar auth_type "password/key"
+        varchar password_enc "AES密文"
+        text private_key_enc "AES密文"
+        varchar passphrase_enc "AES密文"
+        varchar encoding "默认UTF-8"
+        varchar color
+        varchar remark
+        int sort_order
+    }
+```
+
+- 建表脚本：`src/main/resources/schema.sql`，由 `spring.sql.init.mode=always` 在启动时执行（`CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS`，幂等）。
+- 唯一键 `uk_user_username (username, deleted)` 配合逻辑删除：删除后 `deleted=1` 释放账号名，未被删除的账号名保持唯一。
+- 索引：`idx_group_user(user_id)`、`idx_host_user(user_id)`、`idx_host_group(group_id)` 支撑按用户/分组过滤。
+- `MyMetaObjectHandler` 自动填充 `createTime` / `updateTime` / `deleted`；MyBatis-Plus 全局配置 `map-underscore-to-camel-case: true`。
+
+---
+
+## 4. 认证与多用户隔离
+
+### 4.1 登录 / 注册
+
+- `POST /api/auth/register`：`RegisterDTO`（用户名 3-32、密码 6-64、昵称选填）→ BCrypt 加密 → 插入 `t_user`。
+- `POST /api/auth/login`：按用户名查询 → `BCryptPasswordEncoder.matches` 校验 → 签发 JWT（含 `userId`、`username`，有效期 7 天）→ 返回 `{token, user}`。
+- 默认管理员 `admin / admin123` 由 `DataInitializer`（`CommandLineRunner`）在首次启动时检测并创建，密码同样 BCrypt 加密。
+
+### 4.2 JWT 校验链路
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant I as AuthInterceptor
+    participant U as UserContext
+    participant S as Service
+    participant DB as MySQL
+
+    C->>I: /api/hosts (Authorization: Bearer <jwt>)
+    I->>I: resolveToken → validateToken
+    alt token 无效
+        I-->>C: HTTP 401 + R.fail
+    else token 有效
+        I->>I: parseToken 取 userId/username
+        I->>U: ThreadLocal.set(userId, username)
+        I->>S: 放行
+        S->>DB: WHERE user_id = UserContext.getUserId()
+        S-->>C: 仅当前用户数据
+        I->>U: afterCompletion → clear()
+    end
+```
+
+- `UserContext` 是基于 `ThreadLocal` 的当前用户上下文，`AuthInterceptor.afterCompletion` 负责清理，防止线程池复用导致串号。
+- 放行规则：`/api/auth/**`（登录、注册）与 `OPTIONS` 预检请求。
+
+### 4.3 WebSocket 握手鉴权
+
+WebSocket 连接不经过 MVC 拦截器，因此单独实现 `AuthHandshakeInterceptor`：
+
+- 浏览器 WS 无法自定义 Header，token 通过 query 传递：`ws://host/ws/terminal?token=<JWT>`。
+- `beforeHandshake` 校验 token，校验通过后把 `userId`、`username` 写入 `WebSocketSession.attributes`。
+
+### 4.4 隔离落点（重要 Bug 修复）
+
+初版在 WS 链路直接调用 `hostService.getMyHost(hostId)`，该方法内部依赖 `UserContext` ThreadLocal——但 WS 线程没有经过 HTTP 拦截器，`UserContext` 为空，导致有权限的用户也连不上。
+
+修复方式：为 `HostService` 增加显式 userId 重载 `getMyHost(hostId, userId)`，WS 链路（`SshSessionManager.open`）传入握手阶段注入的 `userId`；HTTP 链路继续使用无参重载。**这是多用户隔离的关键实现点**：即使攻击者拿到他人的 `hostId`，也会因 `WHERE user_id = ?` 查不到记录而被拒绝（已实测越权连接被拦截）。
+
+---
+
+## 5. 凭据安全
+
+`AesUtil` 使用 **AES-256-GCM**（`AES/GCM/NoPadding`），密钥来自 `crypto.aes-key`（必须 16/24/32 字节，当前 32 字节）。
+
+- 密文格式：`Base64( 12字节IV || 密文+Tag )`，Tag 长度 128 bit。每次加密随机生成 IV，相同明文得到不同密文。
+- 加密对象：SSH 密码 `password_enc`、私钥 `private_key_enc`、私钥口令 `passphrase_enc`。
+- 写入：`HostServiceImpl.saveHost` 接收 `HostDTO` 明文 → 加密入库；编辑时 `keepCredential=true` 表示保留原凭据（明文留空则不覆盖）。
+- 读取：`HostVO` **不返回任何密文或明文**，仅带 `hasPassword` / `hasPrivateKey` 布尔标记，供前端显示「已配置」。
+- 使用：`SshSessionManager.open` 时才解密，解密后仅存在于内存并立即用于建立连接。
+
+---
+
+## 6. SSH 终端网关（核心）
+
+### 6.1 类职责
+
+| 类 | 职责 |
+|---|---|
+| `TerminalSession` | 封装单个 SSH 连接的 `SSHClient` / `Session` / `Shell`，提供 `connect` / `write` / `resize` / `startReadLoop` / `close` |
+| `SshSessionManager` | 维护 `terminalId → TerminalSession` 的 `ConcurrentHashMap`；负责解密凭据、建连、标记 Redis 在线、清理会话 |
+| `TerminalWebSocketHandler` | WS 消息编解码、状态机、线程安全推送 |
+| `AuthHandshakeInterceptor` | WS 握手鉴权（见 4.3） |
+
+### 6.2 建立连接（`TerminalSession.connect`）
+
+1. `new SSHClient()`，注册 `PromiscuousVerifier`（接受任意主机密钥——见安全提示）。
+2. `connect(host, port)`，`setConnectTimeout(10000)`，`setTimeout(0)`（长连接不因空闲超时断开）。
+3. 认证：
+   - 密码：`client.authPassword(username, credential)`。
+   - 私钥：根据 PEM 内容判断 `OPENSSH PRIVATE KEY` → `OpenSSHKeyFile`，否则 `PKCS8KeyFile`；用 `init(Reader, PasswordFinder)` 从字符串加载（`PasswordUtils.createOneOff`），支持口令。
+4. `session.allocateDefaultPTY()` 分配伪终端。
+5. 设置 `LANG` / `TERM=xterm-256color`：SSHJ 的 `env` 请求在部分服务器（如 OpenSSH 8.0）会被拒绝，已用 try-catch 包裹，**失败不影响连接**（这是实测踩坑点）。
+6. `session.startShell()` 启动交互 shell。
+
+### 6.3 读循环与写
+
+- `startReadLoop` 用 `Thread.ofVirtual().name("ssh-reader-", 0).start(...)` 启动虚拟线程，8 KB 缓冲区循环 `in.read(buf)`，每读到一块通过回调 `onData(byte[])` 推送给 WebSocket。
+- `write(byte[])` 为 `synchronized`，向 shell 输出流写入并 flush，避免并发写乱序。
+- 连接断开（read 返回 -1 或异常）时通过 `onClose` 回调通知前端发送 `closed` 消息。
+
+### 6.4 窗口缩放（resize）
+
+SSHJ 0.39 未暴露公共的 PTY resize API。实现上通过反射调用 `SessionChannel.requestWindowChange(cols, rows, 0, 0)`；反射失败时仅记录 debug 日志，不影响终端使用。前端在容器尺寸变化（`ResizeObserver` / `window.resize`）时计算行列并发送 `resize` 消息。
+
+### 6.5 会话生命周期与在线状态
+
+- 每个连接分配 `terminalId`（无连字符 UUID）存入 `ConcurrentHashMap`。
+- Redis `xterm:online:{userId}` 是 Hash 结构：`field=terminalId, value=hostId`，TTL 24 小时；连接关闭时删除对应 field。Redis 操作失败只告警，不影响连接可用性。
+- WS 关闭或传输异常时调用 `sessionManager.close(terminalId, userId)`，释放 shell/session/client 所有资源，避免 SSH 连接泄漏。
+
+### 6.6 WebSocket 协议
+
+端点：`ws://{host}:{port}/ws/terminal?token=<JWT>`
+
+客户端 → 服务端：
+
+```json
+{"type":"open","hostId":"..."}
+{"type":"input","data":"<base64>"}
+{"type":"resize","cols":120,"rows":30}
+{"type":"ping"}
+```
+
+服务端 → 客户端：
+
+```json
+{"type":"opened","terminalId":"..."}
+{"type":"data","data":"<base64>"}
+{"type":"error","message":"..."}
+{"type":"closed"}
+{"type":"pong"}
+```
+
+- 终端数据是含 UTF-8 中文与控制字符的二进制流，统一用 **Base64** 编解码，避免 JSON 转义与字符编码问题；前端 `xterm.write(Uint8Array)` 还原字节。
+- `send()` 用 `synchronized` 保证 WS 线程与虚拟线程读循环并发推送时的线程安全。
+- 心跳：前端每 25 秒发 `ping`，服务端回 `pong`。
+
+消息时序：
+
+```mermaid
+sequenceDiagram
+    participant FE as 前端 xterm
+    participant WS as WebSocket
+    participant M as SshSessionManager
+    participant T as TerminalSession(虚拟线程)
+    participant LH as 目标 Linux
+
+    FE->>WS: open(hostId)
+    WS->>M: open(hostId, userId)
+    M->>M: 查库(按userId) + AES解密凭据
+    M->>LH: SSHJ 连接 + 认证 + startShell
+    M-->>WS: terminalId
+    WS-->>FE: opened
+    WS->>T: startReadLoop
+    LH-->>T: shell 输出字节
+    T-->>WS: data(base64)
+    WS-->>FE: xterm.write(bytes)
+    FE->>WS: input(base64)
+    WS->>T: write(bytes)
+    T->>LH: shell 输入
+    FE->>WS: resize(cols,rows)
+    WS->>T: 反射 requestWindowChange
+    FE->>WS: WS close
+    WS->>M: close(terminalId,userId)
+    M->>T: close() 释放资源
+```
+
+---
+
+## 7. SFTP 文件管理
+
+采用**短连接**设计：每次文件操作临时建立 SSH + SFTP 连接，操作完成后关闭。相比维护长连接状态更简单可靠，代价是每次操作有连接开销（内网场景可接受）。
+
+- `SftpService` 封装 `list` / `download` / `upload` / `mkdir` / `delete` / `rename`，统一先 `hostService.getMyHost(hostId)` 校验归属，再解密凭据、连接、操作。
+- `RemoteResourceInfo` 提供 `isDirectory()` / `getSize()` / `getMtime()`；下载与上传用 `RemoteFile.read/write` 循环配合内存流实现（SSHJ 0.39 的 `SFTPClient.get/put` 不接受 OutputStream/InputStream，需绕开）。
+- `FileController` 暴露：
+
+  | 方法 | 路径 | 说明 |
+  |---|---|---|
+  | GET | `/api/sftp/list?hostId=&path=` | 列目录 |
+  | GET | `/api/sftp/download?hostId=&path=` | 下载（`Content-Disposition` 用 RFC5987 编码文件名） |
+  | POST | `/api/sftp/upload?hostId=&dir=` | multipart 上传，单文件上限 200 MB |
+  | POST | `/api/sftp/mkdir?hostId=&path=` | 新建目录 |
+  | POST | `/api/sftp/delete?hostId=&path=&directory=` | 删除文件/目录 |
+  | POST | `/api/sftp/rename?hostId=&from=&to=` | 重命名 |
+
+---
+
+## 8. API 接口总览
+
+除 `/api/auth/**` 外，所有接口需在 Header 携带 `Authorization: Bearer <JWT>`。统一响应包装 `R<T>`：`{ code, msg, data }`，`code=200` 为成功。
+
+| 模块 | 方法 | 路径 | 说明 |
+|---|---|---|---|
+| 认证 | POST | `/api/auth/register` | 注册 |
+| 认证 | POST | `/api/auth/login` | 登录，返回 token + user |
+| 认证 | GET | `/api/auth/me` | 当前用户占位接口 |
+| 会话 | GET | `/api/hosts` | 列出我的会话（VO，无明文凭据） |
+| 会话 | POST | `/api/hosts` | 新建/编辑会话（凭据加密入库） |
+| 会话 | DELETE | `/api/hosts/{id}` | 删除会话（逻辑删除） |
+| 分组 | GET | `/api/groups` | 列出我的分组 |
+| 分组 | POST | `/api/groups` | 新建/编辑分组 |
+| 分组 | DELETE | `/api/groups/{id}` | 删除分组（组内会话转为未分组） |
+| SFTP | 见第 7 节 | `/api/sftp/**` | 文件管理 |
+| 终端 | WS | `/ws/terminal?token=` | 见第 6.6 节 |
+
+全局异常处理 `GlobalExceptionHandler` 把 `BusinessException` 与校验异常统一转为 `R.fail`，避免堆栈泄漏到前端。
+
+---
+
+## 9. 包结构
+
+```
+top.yms.xterm
+├── MyXtermApplication.java        启动类
+├── common/        R.java           统一响应
+├── config/        MybatisPlusConfig / WebConfig(CORS+拦截器) / WebSocketConfig
+│                  MyMetaObjectHandler(字段填充) / DataInitializer(默认账号)
+├── controller/    Auth / Host / Group / File(SFTP)
+├── dto/           Login / Register / Host / Group 请求对象
+├── vo/            HostVO（脱敏视图）
+├── entity/        BaseEntity / User / HostGroup / Host
+├── exception/     BusinessException / GlobalExceptionHandler
+├── interceptor/   AuthInterceptor（JWT + UserContext）
+├── mapper/        UserMapper / HostMapper / HostGroupMapper
+├── service/       UserService / HostService / HostGroupService（impl 子包）
+├── ssh/           TerminalSession / SshSessionManager / SftpService
+├── util/          JwtUtil / AesUtil / UserContext
+└── websocket/     AuthHandshakeInterceptor / TerminalWebSocketHandler
+```
+
+---
+
+## 10. 关键实现问题与修复记录
+
+开发过程中解决的几个关键点，供后续维护参考：
+
+1. **端口被环境变量覆盖**：环境注入了 `SERVER__PORT=60030`，Spring Boot 宽松绑定会映射为 `server.port`，覆盖配置文件的 8090。命令行启动必须显式带 `--server.port=18090`（优先级最高）；或在 IDEA Run Configuration 中配置。
+2. **MyBatis-Plus 3.5.9 兼容问题**：3.5.9 将 `PaginationInnerInterceptor` 拆分到 `mybatis-plus-jsqlparser` 模块，boot3 starter 未默认携带。降级到 **3.5.7**，分页拦截器仍在 `extension` 包，结构稳定。
+3. **SSHJ 0.39 API 差异**：`loadKeys` 只接受文件路径，不支持 PEM 字符串——改用 `OpenSSHKeyFile` / `PKCS8KeyFile` 的 `init(Reader, PasswordFinder)`；`SFTPClient.get/put` 不接受流——改用 `RemoteFile.read/write` 循环；无公共 resize API——反射调用 `requestWindowChange`。
+4. **WS 链路 UserContext 为空**：WS 不经过 MVC 拦截器，导致用户隔离校验失败。增加 `getMyHost(hostId, userId)` 重载，WS 显式传 userId（见 4.4）。
+5. **部分 SSH 服务器拒绝 env 请求**：`setEnvVar("LANG"/"TERM")` 抛 `chanreq for env ... failed`，导致连接中断。包裹 try-catch 容错。
+6. **Maven `.part.lock` 残留**：依赖下载中断会留下锁文件导致访问被拒，清理 `~/.m2/repository` 下的 `*.part.lock` / `*.part` 后恢复。
+
+---
+
+## 11. 安全提示与后续演进
+
+**当前限制（上线前必须处理）**
+
+- SSH 主机密钥校验使用 `PromiscuousVerifier`（接受任意密钥），存在中间人风险，仅适合可信内网/测试环境。生产应改为 `KnownHostsVerifier` 或首连信任+指纹确认机制。
+- `jwt.secret` 与 `crypto.aes-key` 为开发默认值，生产环境必须改为独立密钥并通过环境变量注入；一旦更换 AES 密钥，历史加密凭据将无法解密。
+- 当前无细粒度 RBAC（`role` 字段已预留但未用于鉴权），无操作审计日志。
+
+**可演进方向**
+
+- 操作审计：记录谁在何时对哪台主机执行了什么命令（可结合 WebSocket 输入流）。
+- 图形协议：X11 / RDP / VNC 建议集成 Apache Guacamole，不重复造轮子。
+- 会话共享/协作：多个 WS 客户端订阅同一 `terminalId`，广播输出。
+- 凭据托管：接入 Vault 或 SSH Agent，避免应用侧长期持有明文密钥。
+- 在线状态从「进程内 Map + Redis 标记」升级为多实例共享的注册中心，支持水平扩展。
+
+---
+
+## 12. 验证记录
+
+已在本地实测通过：
+
+- 后端 `mvn -DskipTests compile` 零错误；前端 `npm run build` 通过。
+- 登录鉴权与 401 拦截；多用户隔离（admin 看到 1 个会话，新注册用户看到 0 个）。
+- 会话/分组 CRUD；越权连接他人 `hostId` 被正确拦截。
+- 使用测试服务器 `10.240.32.60:22`（root）完成 SSH 连接、登录 banner 接收、命令 `echo` 回显。
+- SFTP 列目录；Vite 代理下的 WebSocket 链路（`/api` 与 `/ws` 均正常转发）。
