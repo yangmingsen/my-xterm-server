@@ -303,6 +303,7 @@ sequenceDiagram
 
   | 方法 | 路径 | 说明 |
   |---|---|---|
+  | GET | `/api/sftp/home?hostId=` | 当前会话用户 home 目录（`sftp.canonicalize(".")`，如 `/root`、`/home/yms`） |
   | GET | `/api/sftp/list?hostId=&path=` | 列目录 |
   | GET | `/api/sftp/download?hostId=&path=&directory=` | 下载文件/目录（目录为 zip；`Content-Disposition` 用 RFC5987 编码文件名） |
   | POST | `/api/sftp/upload?hostId=&dir=` | multipart 上传单个文件 |

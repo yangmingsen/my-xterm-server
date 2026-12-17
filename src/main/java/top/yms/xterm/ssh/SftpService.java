@@ -103,6 +103,18 @@ public class SftpService {
         }
     }
 
+    /** 解析当前会话用户的 home 目录绝对路径（如 /root、/home/yms） */
+    public String home(String hostId) {
+        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+            String home = sftp.canonicalize(".");
+            return (home == null || home.isBlank()) ? "." : home;
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(500, "读取 home 目录失败: " + e.getMessage());
+        }
+    }
+
     private String normPath(String dir) {
         if (dir.equals("/")) return "/";
         return dir.endsWith("/") ? dir : dir + "/";

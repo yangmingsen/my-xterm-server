@@ -25,6 +25,12 @@ public class FileController {
 
     private final SftpService sftpService;
 
+    /** 当前会话用户的 home 目录（SFTP canonicalize(".")） */
+    @GetMapping("/home")
+    public R<String> home(@RequestParam String hostId) {
+        return R.ok(sftpService.home(hostId));
+    }
+
     @GetMapping("/list")
     public R<List<SftpService.FileItem>> list(@RequestParam String hostId,
                                               @RequestParam(required = false) String path) {
