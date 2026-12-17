@@ -295,6 +295,7 @@ sequenceDiagram
 
 - `SftpService` 封装 `list` / `downloadEntry` / `upload` / `uploadFiles` / `mkdir` / `delete` / `rename`，统一先 `hostService.getMyHost(hostId)` 校验归属，再解密凭据、连接、操作。
 - `RemoteResourceInfo` 提供 `isDirectory()` / `getSize()` / `getMtime()`；文件读写用 `RemoteFile.read/write` 循环配合内存流实现（SSHJ 0.39 的 `SFTPClient.get/put` 不接受 OutputStream/InputStream，需绕开）。
+- **目录浏览加速**：`browse(hostId, path)` 在单个 SSH+SFTP 连接里 `canonicalize(path)` 得到绝对路径并复用 `listFiles` 列目录，返回 `BrowseResult(path, files)`。原先前端切 tab 要 `home` + `list` 两次连接，现在一次完成；配合前端缓存实现秒显。
 - **目录下载**：`downloadEntry` 先 `stat` 判断类型；目录时递归 `ls` + `lstat`（跳过符号链接防循环），用 `ZipOutputStream` 打成 `目录名.zip` 返回 `DownloadFile(filename, contentType, data)`。最大深度 32 层、单次传输总大小 500 MB 保护。
 - **文件夹上传**：`uploadFiles(hostId, dir, paths, streams)` 接收与 `MultipartFile` 顺序对应的相对路径，先 `sftp.mkdirs` 创建父目录再写文件；`safeRelativePath` 拒绝绝对路径与 `..` 段，防止写到目标目录之外。单文件最大 500 MB（`writeFile` 与 Spring `multipart.max-file-size/max-request-size` 双重限制）。
 - **目录删除**：`deleteRecursive` 用 `lstat` 判断类型，符号链接直接 `rm`，目录先递归清空子项再 `rmdir`；深度上限 32 层。
@@ -303,8 +304,9 @@ sequenceDiagram
 
   | 方法 | 路径 | 说明 |
   |---|---|---|
-  | GET | `/api/sftp/home?hostId=` | 当前会话用户 home 目录（`sftp.canonicalize(".")`，如 `/root`、`/home/yms`） |
-  | GET | `/api/sftp/list?hostId=&path=` | 列目录 |
+  | GET | `/api/sftp/browse?hostId=&path=` | 一次连接内 `canonicalize` + `ls`，返回 `{ path, files }`；`path` 为空表示 home。前端 tab 切换走此接口 |
+  | GET | `/api/sftp/home?hostId=` | 当前会话用户 home 目录（保留兼容） |
+  | GET | `/api/sftp/list?hostId=&path=` | 仅列目录（保留兼容） |
   | GET | `/api/sftp/download?hostId=&path=&directory=` | 下载文件/目录（目录为 zip；`Content-Disposition` 用 RFC5987 编码文件名） |
   | POST | `/api/sftp/upload?hostId=&dir=` | multipart 上传单个文件 |
   | POST | `/api/sftp/upload-files?hostId=&dir=` | multipart 批量上传（form 中 `files` 与 `paths` 顺序对应，`paths` 为相对路径） |

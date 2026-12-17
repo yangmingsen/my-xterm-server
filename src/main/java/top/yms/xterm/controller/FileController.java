@@ -25,6 +25,13 @@ public class FileController {
 
     private final SftpService sftpService;
 
+    /** 一次连接解析绝对路径 + 列目录，减少 tab 切换时的 SSH 连接次数 */
+    @GetMapping("/browse")
+    public R<SftpService.BrowseResult> browse(@RequestParam String hostId,
+                                              @RequestParam(required = false) String path) {
+        return R.ok(sftpService.browse(hostId, path));
+    }
+
     /** 当前会话用户的 home 目录（SFTP canonicalize(".")） */
     @GetMapping("/home")
     public R<String> home(@RequestParam String hostId) {

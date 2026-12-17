@@ -40,6 +40,9 @@ public class SftpService {
     /** 下载结果：目录会被打成 zip，文件保持原名 */
     public record DownloadFile(String filename, String contentType, byte[] data) {}
 
+    /** 一次连接内解析绝对路径并列出目录，避免 tab 切换时建立两次 SSH 连接 */
+    public record BrowseResult(String path, List<FileItem> files) {}
+
     private static final int MAX_DEPTH = 32;
     private static final long MAX_TRANSFER_BYTES = 500L * 1024 * 1024;
 
@@ -83,24 +86,42 @@ public class SftpService {
     public List<FileItem> list(String hostId, String path) {
         String dir = (path == null || path.isBlank()) ? "." : path;
         try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
-            List<FileItem> items = new ArrayList<>();
-            for (RemoteResourceInfo info : sftp.ls(dir)) {
-                String name = info.getName();
-                if (".".equals(name) || "..".equals(name)) continue;
-                FileAttributes attrs = info.getAttributes();
-                String fullPath = normPath(dir) + name;
-                items.add(new FileItem(name, fullPath, info.isDirectory(), attrs.getSize(), attrs.getMtime()));
-            }
-            items.sort((a, b) -> {
-                if (a.directory() != b.directory()) return a.directory() ? -1 : 1;
-                return a.name().compareToIgnoreCase(b.name());
-            });
-            return items;
+            return listFiles(sftp, dir);
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {
             throw new BusinessException(500, "读取目录失败: " + e.getMessage());
         }
+    }
+
+    /** 一次连接完成 canonicalize + ls，返回绝对路径和文件列表 */
+    public BrowseResult browse(String hostId, String path) {
+        String dir = (path == null || path.isBlank()) ? "." : path;
+        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+            String canonical = sftp.canonicalize(dir);
+            if (canonical == null || canonical.isBlank()) canonical = dir;
+            return new BrowseResult(canonical, listFiles(sftp, canonical));
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(500, "读取目录失败: " + e.getMessage());
+        }
+    }
+
+    private List<FileItem> listFiles(SFTPClient sftp, String dir) throws IOException {
+        List<FileItem> items = new ArrayList<>();
+        for (RemoteResourceInfo info : sftp.ls(dir)) {
+            String name = info.getName();
+            if (".".equals(name) || "..".equals(name)) continue;
+            FileAttributes attrs = info.getAttributes();
+            String fullPath = normPath(dir) + name;
+            items.add(new FileItem(name, fullPath, info.isDirectory(), attrs.getSize(), attrs.getMtime()));
+        }
+        items.sort((a, b) -> {
+            if (a.directory() != b.directory()) return a.directory() ? -1 : 1;
+            return a.name().compareToIgnoreCase(b.name());
+        });
+        return items;
     }
 
     /** 解析当前会话用户的 home 目录绝对路径（如 /root、/home/yms） */
