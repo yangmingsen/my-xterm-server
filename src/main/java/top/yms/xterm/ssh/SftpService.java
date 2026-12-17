@@ -34,6 +34,7 @@ public class SftpService {
 
     private final HostService hostService;
     private final AesUtil aesUtil;
+    private final UploadProgressTracker uploadProgressTracker;
 
     public record FileItem(String name, String path, boolean directory, long size, long modified) {}
 
@@ -43,11 +44,21 @@ public class SftpService {
     /** 一次连接内解析绝对路径并列出目录，避免 tab 切换时建立两次 SSH 连接 */
     public record BrowseResult(String path, List<FileItem> files) {}
 
+    /** 批量删除项：path 为绝对路径，directory 标记是否目录 */
+    public record DeleteTarget(String path, boolean directory) {}
+
     private static final int MAX_DEPTH = 32;
     private static final long MAX_TRANSFER_BYTES = 500L * 1024 * 1024;
 
     private SSHClient connect(String hostId) {
-        HostEntity host = hostService.getMyHost(hostId);
+        return connect(hostId, null);
+    }
+
+    /** 显式 userId：供 StreamingResponseBody 等异步线程使用（线程无 UserContext ThreadLocal） */
+    private SSHClient connect(String hostId, String userId) {
+        HostEntity host = (userId == null)
+                ? hostService.getMyHost(hostId)
+                : hostService.getMyHost(hostId, userId);
         if (host == null) {
             throw new BusinessException(404, "会话不存在或无权限");
         }
@@ -167,6 +178,41 @@ public class SftpService {
         }
     }
 
+    /** 查询文件大小（流式下载用它设置 Content-Length，前端据此算进度） */
+    public long fileSize(String hostId, String path) {
+        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+            FileAttributes attrs = sftp.stat(path);
+            if (attrs.getSize() > MAX_TRANSFER_BYTES) {
+                throw new BusinessException(500, "文件超过 500MB，已终止下载");
+            }
+            return attrs.getSize();
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(500, "读取文件信息失败: " + e.getMessage());
+        }
+    }
+
+    /** 流式下载单个文件：边读 SFTP 边写入响应输出流，前端可实时看到进度 */
+    public void streamFile(String hostId, String path, OutputStream out) {
+        streamFile(hostId, path, out, null);
+    }
+
+    /** 流式下载（异步线程用显式 userId 校验会话归属） */
+    public void streamFile(String hostId, String path, OutputStream out, String userId) {
+        try (SSHClient client = connect(hostId, userId); SFTPClient sftp = client.newSFTPClient()) {
+            if (sftp.stat(path).getType() == FileMode.Type.DIRECTORY) {
+                throw new BusinessException(500, "该路径是目录，请使用目录下载");
+            }
+            copyRemoteFile(sftp, path, out, new long[1]);
+            out.flush();
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(500, "下载失败: " + e.getMessage());
+        }
+    }
+
     private void writeDirToZip(SFTPClient sftp, String dir, String zipPrefix,
                                ZipOutputStream zip, long[] total, int depth) throws IOException {
         if (depth > MAX_DEPTH) {
@@ -233,6 +279,11 @@ public class SftpService {
 
     /** 上传本地文件夹：paths 为相对路径（含子目录），自动创建缺失的父目录 */
     public void uploadFiles(String hostId, String dir, List<String> paths, List<InputStream> streams) {
+        uploadFiles(hostId, dir, paths, streams, null);
+    }
+
+    /** 带进度上报的上传：uploadId 用于前端轮询写入 SFTP 的进度 */
+    public void uploadFiles(String hostId, String dir, List<String> paths, List<InputStream> streams, String uploadId) {
         if (paths == null || streams == null || paths.size() != streams.size()) {
             throw new BusinessException(400, "上传参数不正确");
         }
@@ -243,7 +294,7 @@ public class SftpService {
                 int slash = target.lastIndexOf('/');
                 if (slash > 0) sftp.mkdirs(target.substring(0, slash));
                 try (InputStream in = streams.get(i)) {
-                    writeFile(sftp, target, in);
+                    writeFile(sftp, target, in, uploadId);
                 }
             }
         } catch (BusinessException e) {
@@ -254,6 +305,10 @@ public class SftpService {
     }
 
     private void writeFile(SFTPClient sftp, String target, InputStream in) throws IOException {
+        writeFile(sftp, target, in, null);
+    }
+
+    private void writeFile(SFTPClient sftp, String target, InputStream in, String uploadId) throws IOException {
         try (RemoteFile rf = sftp.open(target, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.TRUNC))) {
             byte[] buf = new byte[16384];
             long offset = 0;
@@ -264,6 +319,8 @@ public class SftpService {
                     throw new BusinessException(500, "单个文件上传超过 500MB，已终止");
                 }
                 rf.write(offset - n, buf, 0, n);
+                // 每写入一块就上报，前端可实时看到后端→远端 SFTP 的进度
+                if (uploadId != null) uploadProgressTracker.advance(uploadId, n);
             }
         }
     }
@@ -293,8 +350,17 @@ public class SftpService {
     }
 
     public void delete(String hostId, String path, boolean directory) {
+        deleteMany(hostId, List.of(new DeleteTarget(path, directory)));
+    }
+
+    /** 一次连接批量删除多个文件/目录，避免逐项删除反复建立 SSH 连接 */
+    public void deleteMany(String hostId, List<DeleteTarget> targets) {
+        if (targets == null || targets.isEmpty()) return;
         try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
-            deleteRecursive(sftp, path, directory, 0);
+            for (DeleteTarget t : targets) {
+                if (t == null || t.path() == null || t.path().isBlank()) continue;
+                deleteRecursive(sftp, t.path(), t.directory(), 0);
+            }
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {

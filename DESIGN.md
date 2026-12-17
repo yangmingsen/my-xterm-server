@@ -293,12 +293,18 @@ sequenceDiagram
 
 采用**短连接**设计：每次文件操作临时建立 SSH + SFTP 连接，操作完成后关闭。相比维护长连接状态更简单可靠，代价是每次操作有连接开销（内网场景可接受）。
 
-- `SftpService` 封装 `list` / `downloadEntry` / `upload` / `uploadFiles` / `mkdir` / `delete` / `rename`，统一先 `hostService.getMyHost(hostId)` 校验归属，再解密凭据、连接、操作。
+- `SftpService` 封装 `list` / `browse` / `home` / `downloadEntry` / `upload` / `uploadFiles` / `mkdir` / `delete` / `deleteMany` / `rename`，统一先 `hostService.getMyHost(hostId)` 校验归属，再解密凭据、连接、操作。
 - `RemoteResourceInfo` 提供 `isDirectory()` / `getSize()` / `getMtime()`；文件读写用 `RemoteFile.read/write` 循环配合内存流实现（SSHJ 0.39 的 `SFTPClient.get/put` 不接受 OutputStream/InputStream，需绕开）。
 - **目录浏览加速**：`browse(hostId, path)` 在单个 SSH+SFTP 连接里 `canonicalize(path)` 得到绝对路径并复用 `listFiles` 列目录，返回 `BrowseResult(path, files)`。原先前端切 tab 要 `home` + `list` 两次连接，现在一次完成；配合前端缓存实现秒显。
 - **目录下载**：`downloadEntry` 先 `stat` 判断类型；目录时递归 `ls` + `lstat`（跳过符号链接防循环），用 `ZipOutputStream` 打成 `目录名.zip` 返回 `DownloadFile(filename, contentType, data)`。最大深度 32 层、单次传输总大小 500 MB 保护。
-- **文件夹上传**：`uploadFiles(hostId, dir, paths, streams)` 接收与 `MultipartFile` 顺序对应的相对路径，先 `sftp.mkdirs` 创建父目录再写文件；`safeRelativePath` 拒绝绝对路径与 `..` 段，防止写到目标目录之外。单文件最大 500 MB（`writeFile` 与 Spring `multipart.max-file-size/max-request-size` 双重限制）。
-- **目录删除**：`deleteRecursive` 用 `lstat` 判断类型，符号链接直接 `rm`，目录先递归清空子项再 `rmdir`；深度上限 32 层。
+- **单文件流式下载**：`/api/sftp/stream` 用 `StreamingResponseBody`。`fileSize` 先 `stat` 拿大小并设置 `Content-Length`（超 500 MB 直接拒绝），`streamFile` 在响应输出流上边读 SFTP 边写、逐块 flush。解决原先 `downloadEntry` 把整个文件读进内存后才返回导致大文件进度条长时间停在 0% 的问题；前端 `ReadableStream` 按 `Content-Length` 实时显示进度。
+  - **异步线程鉴权**：`StreamingResponseBody` 在异步线程执行，拿不到请求线程的 `UserContext` ThreadLocal。controller 在请求线程先取 `UserContext.getUserId()` 传给 `streamFile(hostId, path, out, userId)`，`connect` 改用 `hostService.getMyHost(hostId, userId)` 显式校验归属（与 WebSocket 同理），否则异步任务会因"会话不存在或无权限"返回 500。
+- **文件夹上传**：`uploadFiles(hostId, dir, paths, streams, uploadId)` 接收与 `MultipartFile` 顺序对应的相对路径，先 `sftp.mkdirs` 创建父目录再写文件；`safeRelativePath` 拒绝绝对路径与 `..` 段，防止写到目标目录之外。单文件最大 500 MB（`writeFile` 与 Spring `multipart.max-file-size/max-request-size` 双重限制）。
+- **上传真实进度（WebSocket 推送）**：浏览器上传分两段——① 浏览器→后端（`xhr.upload.onprogress` 可测，本机很快），② 后端→远端 SFTP（真正耗时）。`UploadProgressTracker`（Spring `@Component`）按 `uploadId` 维护 `{total, written, done}`，controller 在 `upload-files` 入口 `start`，`writeFile` 每写一块 `advance`（100ms 节流推送），`finally` 里 `finish`。
+  - **早期用 HTTP 轮询 `GET /upload-progress` 曾导致进度卡在 40%**：大文件上传时浏览器在同一域名 keep-alive 连接上会复用连接，轮询 GET 请求被上传 POST 长时间占用/排队，前端拿不到 `written`，进度死卡在浏览器→后端这段的上限 40%。实测后端进度上报本身正常（written 平滑增长），确认瓶颈在 HTTP 轮询的连接层面。
+  - **改为 WebSocket 主动推送**：新增 `ws://.../ws/upload-progress?token=&uploadId=`（`UploadProgressWebSocketHandler`，复用 `AuthHandshakeInterceptor` 鉴权）。WS 是独立连接，不受上传 POST 阻塞；客户端订阅后 tracker 立即推一次当前快照，之后 `advance`/`finish` 实时推送 `{"type":"progress","total","written","done"}`。断线时前端降级回轮询（兼容旧后端）。进度项在内存，完成后保留 60 秒供迟到订阅者读取，由守护线程定期清理，无持久化。
+  - 前端段1 映射 0~40%，WS 推送的段2 映射 40~100%，`combine()` 合并；`done` 或上传请求返回即置 100%。
+- **目录删除**：`deleteRecursive` 用 `lstat` 判断类型，符号链接直接 `rm`，目录先递归清空子项再 `rmdir`；深度上限 32 层。`deleteMany(hostId, List<DeleteTarget>)` 在一次 SSH+SFTP 连接内批量删除多项（前端多选删除走此接口，`DeleteTarget(path, directory)`）。
 - `mkdir` 使用 `mkdirs`，支持一次创建多级目录。
 - `FileController` 暴露：
 
@@ -307,11 +313,14 @@ sequenceDiagram
   | GET | `/api/sftp/browse?hostId=&path=` | 一次连接内 `canonicalize` + `ls`，返回 `{ path, files }`；`path` 为空表示 home。前端 tab 切换走此接口 |
   | GET | `/api/sftp/home?hostId=` | 当前会话用户 home 目录（保留兼容） |
   | GET | `/api/sftp/list?hostId=&path=` | 仅列目录（保留兼容） |
-  | GET | `/api/sftp/download?hostId=&path=&directory=` | 下载文件/目录（目录为 zip；`Content-Disposition` 用 RFC5987 编码文件名） |
+  | GET | `/api/sftp/stream?hostId=&path=` | 单文件流式下载（带 `Content-Length`，进度实时，推荐前端使用） |
+  | GET | `/api/sftp/download?hostId=&path=&directory=` | 下载文件/目录（目录为 zip；`Content-Disposition` 用 RFC5987 编码文件名，带 `Content-Length`） |
   | POST | `/api/sftp/upload?hostId=&dir=` | multipart 上传单个文件 |
-  | POST | `/api/sftp/upload-files?hostId=&dir=` | multipart 批量上传（form 中 `files` 与 `paths` 顺序对应，`paths` 为相对路径） |
+  | POST | `/api/sftp/upload-files?hostId=&dir=&uploadId=` | multipart 批量上传（form 中 `files` 与 `paths` 顺序对应，`paths` 为相对路径；`uploadId` 可选，用于进度上报） |
+  | GET | `/api/sftp/upload-progress?uploadId=` | 查询后端写入远端 SFTP 的进度 `{ total, written, done }` |
   | POST | `/api/sftp/mkdir?hostId=&path=` | 新建目录（支持多级） |
-  | POST | `/api/sftp/delete?hostId=&path=&directory=` | 删除文件/目录（目录递归删除） |
+  | POST | `/api/sftp/delete?hostId=&path=&directory=` | 删除文件/目录（目录递归删除，保留兼容） |
+  | POST | `/api/sftp/delete-many?hostId=` | 批量删除（body 为 `[{path, directory}]`，一次连接完成） |
   | POST | `/api/sftp/rename?hostId=&from=&to=` | 重命名 |
 
 ---
@@ -337,6 +346,7 @@ sequenceDiagram
 | 分组 | POST | `/api/groups/{id}/move?parentId=` | 拖拽移动文件夹到新父目录（`parentId` 为空=树根）；内置根目录不可移动，禁止移入自身/子孙（成环校验） |
 | SFTP | 见第 7 节 | `/api/sftp/**` | 文件管理（含目录 ZIP 下载、文件夹批量上传与递归删除） |
 | 终端 | WS | `/ws/terminal?token=` | 见第 6.6 节 |
+| 上传进度 | WS | `/ws/upload-progress?token=&uploadId=` | 后端写入远端 SFTP 的真实进度主动推送（替代 HTTP 轮询，解决进度卡 40%）；`GET /api/sftp/upload-progress` 保留作降级兼容 |
 
 全局异常处理 `GlobalExceptionHandler` 把 `BusinessException` 与校验异常统一转为 `R.fail`，避免堆栈泄漏到前端。
 
@@ -362,7 +372,7 @@ top.yms.xterm
 ├── service/       UserService / HostService / HostGroupService（impl 子包）
 ├── ssh/           TerminalSession / SshSessionManager / SftpService
 ├── util/          JwtUtil / AesUtil / UserContext / GroupUtil(内置未分组id)
-└── websocket/     AuthHandshakeInterceptor / TerminalWebSocketHandler
+└── websocket/     AuthHandshakeInterceptor / TerminalWebSocketHandler / UploadProgressWebSocketHandler
 ```
 
 ---
