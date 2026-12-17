@@ -70,12 +70,13 @@ flowchart TB
 
 ## 3. 数据模型
 
-三张表，均含 `id`（雪花 ID，`VARCHAR(32)`）、`create_time`、`update_time`、`deleted`（逻辑删除）公共字段（见 `BaseEntity`）。
+三张业务表均含 `id`（雪花 ID，`VARCHAR(32)`）、`create_time`、`update_time`、`deleted`（逻辑删除）公共字段（见 `BaseEntity`）；另有一张 UI 状态表 `t_ui_state` 以 `user_id` 为主键（见下文）。
 
 ```mermaid
 erDiagram
     t_user ||--o{ t_host_group : owns
     t_user ||--o{ t_host : owns
+    t_user ||--o| t_ui_state : has
     t_host_group ||--o{ t_host_group : parent_of
     t_host_group ||--o| t_host : groups
 
@@ -111,6 +112,12 @@ erDiagram
         varchar color
         varchar remark
         int sort_order
+    }
+    t_ui_state {
+        varchar user_id PK "所属用户(每个用户一条)"
+        mediumtext state_json "序列化的 UI 状态 JSON"
+        bigint saved_at "前端保存时间戳(ms), 多端比较"
+        datetime update_time
     }
 ```
 
@@ -347,8 +354,19 @@ sequenceDiagram
 | SFTP | 见第 7 节 | `/api/sftp/**` | 文件管理（含目录 ZIP 下载、文件夹批量上传与递归删除） |
 | 终端 | WS | `/ws/terminal?token=` | 见第 6.6 节 |
 | 上传进度 | WS | `/ws/upload-progress?token=&uploadId=` | 后端写入远端 SFTP 的真实进度主动推送（替代 HTTP 轮询，解决进度卡 40%）；`GET /api/sftp/upload-progress` 保留作降级兼容 |
+| UI 状态 | GET | `/api/ui-state` | 读取当前用户的工作状态备份（tab/视图/SFTP 路径的序列化 JSON + savedAt），无记录返回空 data |
+| UI 状态 | POST | `/api/ui-state` | 保存当前用户的工作状态备份，body `{stateJson, savedAt}`，按 JWT userId upsert 到 `t_ui_state` |
 
 全局异常处理 `GlobalExceptionHandler` 把 `BusinessException` 与校验异常统一转为 `R.fail`，避免堆栈泄漏到前端。
+
+### 8.1 UI 工作状态跨端同步
+
+前端把「打开的 tab / 当前激活 tab / 左侧是会话树还是 SFTP / 当前 SFTP 主机与停留路径」序列化为一份 JSON 持久化；后端提供服务端备份以支持换浏览器/换设备恢复：
+
+- **存储**：`t_ui_state` 表以 `user_id` 为主键，每用户一条，`state_json` 存整份 JSON、`saved_at` 存前端时间戳。用 **MySQL 持久化**（不用 Redis），服务重启或缓存清空都不丢。
+- **隔离**：`UiStateServiceImpl` 从 `UserContext.getUserId()`（JWT 解析注入）取 userId，前端无需传，天然按用户隔离。
+- **接口**：`GET /api/ui-state` 读回 `{stateJson, savedAt}`（无记录返回空 data）；`POST /api/ui-state` 按主键存在即更新、不存在即插入。
+- **安全**：tab 只存 `hostId` 不存凭据；恢复时用客户端最新会话列表重建，已删除的会话自动跳过。
 
 ---
 

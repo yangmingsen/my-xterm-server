@@ -44,6 +44,15 @@ PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 
+-- UI 工作状态表（按用户保存 tab/左侧视图/SFTP 路径，支持换浏览器同步）
+CREATE TABLE IF NOT EXISTS t_ui_state (
+    user_id      VARCHAR(32)  NOT NULL COMMENT '所属用户',
+    state_json   MEDIUMTEXT   NOT NULL COMMENT '序列化的 UI 状态 JSON',
+    saved_at     BIGINT       DEFAULT 0 COMMENT '前端保存时间戳(ms)，用于多端冲突比较',
+    update_time  DATETIME     DEFAULT NULL,
+    PRIMARY KEY (user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='UI工作状态表';
+
 -- 主机会话表
 CREATE TABLE IF NOT EXISTS t_host (
     id              VARCHAR(32)  NOT NULL,
