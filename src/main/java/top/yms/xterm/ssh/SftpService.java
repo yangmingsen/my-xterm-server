@@ -14,14 +14,16 @@ import top.yms.xterm.exception.BusinessException;
 import top.yms.xterm.service.HostService;
 import top.yms.xterm.util.AesUtil;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
  * SFTP 文件管理：每次操作建立短连接，简单可靠。
@@ -34,6 +36,12 @@ public class SftpService {
     private final AesUtil aesUtil;
 
     public record FileItem(String name, String path, boolean directory, long size, long modified) {}
+
+    /** 下载结果：目录会被打成 zip，文件保持原名 */
+    public record DownloadFile(String filename, String contentType, byte[] data) {}
+
+    private static final int MAX_DEPTH = 32;
+    private static final long MAX_TRANSFER_BYTES = 500L * 1024 * 1024;
 
     private SSHClient connect(String hostId) {
         HostEntity host = hostService.getMyHost(hostId);
@@ -100,18 +108,25 @@ public class SftpService {
         return dir.endsWith("/") ? dir : dir + "/";
     }
 
-    /** 下载文件：写入输出流 */
-    public void download(String hostId, String path, OutputStream out) {
+    /** 下载文件或目录；目录递归打成 zip 返回 */
+    public DownloadFile downloadEntry(String hostId, String path, boolean directoryHint) {
         try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
-            try (RemoteFile rf = sftp.open(path, EnumSet.of(OpenMode.READ))) {
-                byte[] buf = new byte[16384];
-                long offset = 0;
-                int n;
-                while ((n = rf.read(offset, buf, 0, buf.length)) > 0) {
-                    out.write(buf, 0, n);
-                    offset += n;
+            String name = baseName(path);
+            FileMode.Type type = sftp.stat(path).getType();
+            // 以服务端 stat 结果为准，避免前端 directory 标记过期导致误下载
+            boolean directory = type == FileMode.Type.DIRECTORY
+                    || (directoryHint && type == FileMode.Type.UNKNOWN);
+            if (directory) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (ZipOutputStream zip = new ZipOutputStream(bytes)) {
+                    long[] total = new long[1];
+                    writeDirToZip(sftp, path, name, zip, total, 0);
                 }
+                return new DownloadFile(name + ".zip", "application/zip", bytes.toByteArray());
             }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            copyRemoteFile(sftp, path, bytes, new long[1]);
+            return new DownloadFile(name, "application/octet-stream", bytes.toByteArray());
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {
@@ -119,18 +134,83 @@ public class SftpService {
         }
     }
 
-    /** 上传文件：从输入流读取 */
+    private void writeDirToZip(SFTPClient sftp, String dir, String zipPrefix,
+                               ZipOutputStream zip, long[] total, int depth) throws IOException {
+        if (depth > MAX_DEPTH) {
+            throw new BusinessException(500, "目录层级超过 " + MAX_DEPTH + " 层，已终止下载");
+        }
+        for (RemoteResourceInfo info : sftp.ls(dir)) {
+            String entryName = info.getName();
+            if (".".equals(entryName) || "..".equals(entryName)) continue;
+            String childPath = joinPath(dir, entryName);
+            // 符号链接不跟进，避免循环；如需下载链接目标请直接打开目标文件
+            if (sftp.lstat(childPath).getType() == FileMode.Type.SYMLINK) continue;
+            String zipName = zipPrefix + "/" + entryName;
+            if (info.isDirectory()) {
+                zip.putNextEntry(new ZipEntry(zipName + "/"));
+                zip.closeEntry();
+                writeDirToZip(sftp, childPath, zipName, zip, total, depth + 1);
+            } else {
+                zip.putNextEntry(new ZipEntry(zipName));
+                copyRemoteFile(sftp, childPath, zip, total);
+                zip.closeEntry();
+            }
+        }
+    }
+
+    private void copyRemoteFile(SFTPClient sftp, String path, OutputStream out, long[] total) throws IOException {
+        try (RemoteFile rf = sftp.open(path, EnumSet.of(OpenMode.READ))) {
+            byte[] buf = new byte[16384];
+            long offset = 0;
+            int n;
+            while ((n = rf.read(offset, buf, 0, buf.length)) > 0) {
+                total[0] += n;
+                if (total[0] > MAX_TRANSFER_BYTES) {
+                    throw new BusinessException(500, "下载内容超过 500MB，已终止");
+                }
+                out.write(buf, 0, n);
+                offset += n;
+            }
+        }
+    }
+
+    private String baseName(String path) {
+        String p = path == null ? "" : path.replace('\\', '/');
+        int idx = p.lastIndexOf('/');
+        String name = idx >= 0 ? p.substring(idx + 1) : p;
+        if (name.isBlank() || ".".equals(name)) return "root";
+        return name;
+    }
+
+    private String joinPath(String dir, String name) {
+        if (dir == null || dir.isBlank() || ".".equals(dir)) return name;
+        return dir.endsWith("/") ? dir + name : dir + "/" + name;
+    }
+
+    /** 上传单个文件：从输入流读取 */
     public void upload(String hostId, String dir, String filename, InputStream in) {
         try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
-            String target = (dir == null || dir.isBlank() || ".".equals(dir))
-                    ? filename : (dir.endsWith("/") ? dir + filename : dir + "/" + filename);
-            try (RemoteFile rf = sftp.open(target, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.TRUNC))) {
-                byte[] buf = new byte[16384];
-                long offset = 0;
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    rf.write(offset, buf, 0, n);
-                    offset += n;
+            writeFile(sftp, joinPath(dir, safeRelativePath(filename)), in);
+        } catch (BusinessException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new BusinessException(500, "上传失败: " + e.getMessage());
+        }
+    }
+
+    /** 上传本地文件夹：paths 为相对路径（含子目录），自动创建缺失的父目录 */
+    public void uploadFiles(String hostId, String dir, List<String> paths, List<InputStream> streams) {
+        if (paths == null || streams == null || paths.size() != streams.size()) {
+            throw new BusinessException(400, "上传参数不正确");
+        }
+        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+            for (int i = 0; i < paths.size(); i++) {
+                String relative = safeRelativePath(paths.get(i));
+                String target = joinPath(dir, relative);
+                int slash = target.lastIndexOf('/');
+                if (slash > 0) sftp.mkdirs(target.substring(0, slash));
+                try (InputStream in = streams.get(i)) {
+                    writeFile(sftp, target, in);
                 }
             }
         } catch (BusinessException e) {
@@ -140,9 +220,38 @@ public class SftpService {
         }
     }
 
+    private void writeFile(SFTPClient sftp, String target, InputStream in) throws IOException {
+        try (RemoteFile rf = sftp.open(target, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.TRUNC))) {
+            byte[] buf = new byte[16384];
+            long offset = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                offset += n;
+                if (offset > MAX_TRANSFER_BYTES) {
+                    throw new BusinessException(500, "单个文件上传超过 500MB，已终止");
+                }
+                rf.write(offset - n, buf, 0, n);
+            }
+        }
+    }
+
+    /** 相对路径校验：拒绝绝对路径和 ".."，防止写到目标目录之外 */
+    private String safeRelativePath(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new BusinessException(400, "文件名不能为空");
+        }
+        String path = raw.replace('\\', '/').replaceFirst("^/+", "");
+        for (String segment : path.split("/")) {
+            if (segment.equals("..") || segment.equals(".") || segment.isBlank()) {
+                throw new BusinessException(400, "非法的相对路径: " + raw);
+            }
+        }
+        return path;
+    }
+
     public void mkdir(String hostId, String path) {
         try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
-            sftp.mkdir(path);
+            sftp.mkdirs(path);
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {
@@ -152,12 +261,33 @@ public class SftpService {
 
     public void delete(String hostId, String path, boolean directory) {
         try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
-            if (directory) sftp.rmdir(path); else sftp.rm(path);
+            deleteRecursive(sftp, path, directory, 0);
         } catch (BusinessException e) {
             throw e;
         } catch (Exception e) {
             throw new BusinessException(500, "删除失败: " + e.getMessage());
         }
+    }
+
+    private void deleteRecursive(SFTPClient sftp, String path, boolean directory, int depth) throws IOException {
+        if (depth > MAX_DEPTH) {
+            throw new BusinessException(500, "目录层级超过 " + MAX_DEPTH + " 层，已终止删除");
+        }
+        FileMode.Type type = sftp.lstat(path).getType();
+        if (type == FileMode.Type.SYMLINK || (directory && type != FileMode.Type.DIRECTORY)) {
+            sftp.rm(path);
+            return;
+        }
+        if (type != FileMode.Type.DIRECTORY) {
+            sftp.rm(path);
+            return;
+        }
+        for (RemoteResourceInfo info : sftp.ls(path)) {
+            String name = info.getName();
+            if (".".equals(name) || "..".equals(name)) continue;
+            deleteRecursive(sftp, joinPath(path, name), info.isDirectory(), depth + 1);
+        }
+        sftp.rmdir(path);
     }
 
     public void rename(String hostId, String from, String to) {

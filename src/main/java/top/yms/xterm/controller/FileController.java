@@ -9,9 +9,10 @@ import org.springframework.web.multipart.MultipartFile;
 import top.yms.xterm.common.R;
 import top.yms.xterm.ssh.SftpService;
 
-import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -32,15 +33,14 @@ public class FileController {
 
     @GetMapping("/download")
     public ResponseEntity<byte[]> download(@RequestParam String hostId,
-                                           @RequestParam String path) {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        sftpService.download(hostId, path, out);
-        String filename = path.substring(path.lastIndexOf('/') + 1);
-        String encoded = URLEncoder.encode(filename, StandardCharsets.UTF_8).replace("+", "%20");
+                                           @RequestParam String path,
+                                           @RequestParam(defaultValue = "false") boolean directory) {
+        SftpService.DownloadFile file = sftpService.downloadEntry(hostId, path, directory);
+        String encoded = URLEncoder.encode(file.filename(), StandardCharsets.UTF_8).replace("+", "%20");
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename*=UTF-8''" + encoded)
-                .contentType(MediaType.APPLICATION_OCTET_STREAM)
-                .body(out.toByteArray());
+                .contentType(MediaType.parseMediaType(file.contentType()))
+                .body(file.data());
     }
 
     @PostMapping("/upload")
@@ -51,6 +51,26 @@ public class FileController {
             sftpService.upload(hostId, dir, file.getOriginalFilename(), in);
         } catch (Exception e) {
             throw new top.yms.xterm.exception.BusinessException("上传失败: " + e.getMessage());
+        }
+        return R.ok();
+    }
+
+    /** 上传本地文件夹：files 与 paths 顺序一一对应，paths 是保留子目录的相对路径 */
+    @PostMapping("/upload-files")
+    public R<Void> uploadFiles(@RequestParam String hostId,
+                               @RequestParam(required = false) String dir,
+                               @RequestParam("paths") List<String> paths,
+                               @RequestParam("files") List<MultipartFile> files) {
+        List<java.io.InputStream> streams = new ArrayList<>();
+        try {
+            for (MultipartFile file : files) streams.add(file.getInputStream());
+            sftpService.uploadFiles(hostId, dir, paths, streams);
+        } catch (IOException e) {
+            throw new top.yms.xterm.exception.BusinessException("读取上传文件失败: " + e.getMessage());
+        } finally {
+            for (java.io.InputStream in : streams) {
+                try { in.close(); } catch (IOException ignored) {}
+            }
         }
         return R.ok();
     }

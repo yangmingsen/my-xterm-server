@@ -293,17 +293,22 @@ sequenceDiagram
 
 采用**短连接**设计：每次文件操作临时建立 SSH + SFTP 连接，操作完成后关闭。相比维护长连接状态更简单可靠，代价是每次操作有连接开销（内网场景可接受）。
 
-- `SftpService` 封装 `list` / `download` / `upload` / `mkdir` / `delete` / `rename`，统一先 `hostService.getMyHost(hostId)` 校验归属，再解密凭据、连接、操作。
-- `RemoteResourceInfo` 提供 `isDirectory()` / `getSize()` / `getMtime()`；下载与上传用 `RemoteFile.read/write` 循环配合内存流实现（SSHJ 0.39 的 `SFTPClient.get/put` 不接受 OutputStream/InputStream，需绕开）。
+- `SftpService` 封装 `list` / `downloadEntry` / `upload` / `uploadFiles` / `mkdir` / `delete` / `rename`，统一先 `hostService.getMyHost(hostId)` 校验归属，再解密凭据、连接、操作。
+- `RemoteResourceInfo` 提供 `isDirectory()` / `getSize()` / `getMtime()`；文件读写用 `RemoteFile.read/write` 循环配合内存流实现（SSHJ 0.39 的 `SFTPClient.get/put` 不接受 OutputStream/InputStream，需绕开）。
+- **目录下载**：`downloadEntry` 先 `stat` 判断类型；目录时递归 `ls` + `lstat`（跳过符号链接防循环），用 `ZipOutputStream` 打成 `目录名.zip` 返回 `DownloadFile(filename, contentType, data)`。最大深度 32 层、单次传输总大小 500 MB 保护。
+- **文件夹上传**：`uploadFiles(hostId, dir, paths, streams)` 接收与 `MultipartFile` 顺序对应的相对路径，先 `sftp.mkdirs` 创建父目录再写文件；`safeRelativePath` 拒绝绝对路径与 `..` 段，防止写到目标目录之外。单文件最大 500 MB（`writeFile` 与 Spring `multipart.max-file-size/max-request-size` 双重限制）。
+- **目录删除**：`deleteRecursive` 用 `lstat` 判断类型，符号链接直接 `rm`，目录先递归清空子项再 `rmdir`；深度上限 32 层。
+- `mkdir` 使用 `mkdirs`，支持一次创建多级目录。
 - `FileController` 暴露：
 
   | 方法 | 路径 | 说明 |
   |---|---|---|
   | GET | `/api/sftp/list?hostId=&path=` | 列目录 |
-  | GET | `/api/sftp/download?hostId=&path=` | 下载（`Content-Disposition` 用 RFC5987 编码文件名） |
-  | POST | `/api/sftp/upload?hostId=&dir=` | multipart 上传，单文件上限 200 MB |
-  | POST | `/api/sftp/mkdir?hostId=&path=` | 新建目录 |
-  | POST | `/api/sftp/delete?hostId=&path=&directory=` | 删除文件/目录 |
+  | GET | `/api/sftp/download?hostId=&path=&directory=` | 下载文件/目录（目录为 zip；`Content-Disposition` 用 RFC5987 编码文件名） |
+  | POST | `/api/sftp/upload?hostId=&dir=` | multipart 上传单个文件 |
+  | POST | `/api/sftp/upload-files?hostId=&dir=` | multipart 批量上传（form 中 `files` 与 `paths` 顺序对应，`paths` 为相对路径） |
+  | POST | `/api/sftp/mkdir?hostId=&path=` | 新建目录（支持多级） |
+  | POST | `/api/sftp/delete?hostId=&path=&directory=` | 删除文件/目录（目录递归删除） |
   | POST | `/api/sftp/rename?hostId=&from=&to=` | 重命名 |
 
 ---
@@ -327,7 +332,7 @@ sequenceDiagram
 | 分组 | POST | `/api/groups` | 新建/编辑文件夹（支持 `parentId`） |
 | 分组 | DELETE | `/api/groups/{id}` | 删除普通文件夹及子目录（会话转为未分组）；删除内置根目录则清空其下所有会话和子目录 |
 | 分组 | POST | `/api/groups/{id}/move?parentId=` | 拖拽移动文件夹到新父目录（`parentId` 为空=树根）；内置根目录不可移动，禁止移入自身/子孙（成环校验） |
-| SFTP | 见第 7 节 | `/api/sftp/**` | 文件管理 |
+| SFTP | 见第 7 节 | `/api/sftp/**` | 文件管理（含目录 ZIP 下载、文件夹批量上传与递归删除） |
 | 终端 | WS | `/ws/terminal?token=` | 见第 6.6 节 |
 
 全局异常处理 `GlobalExceptionHandler` 把 `BusinessException` 与校验异常统一转为 `R.fail`，避免堆栈泄漏到前端。
