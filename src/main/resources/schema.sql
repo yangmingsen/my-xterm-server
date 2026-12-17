@@ -1,6 +1,7 @@
 -- my-xterm-server 数据库表结构 (MySQL 5.7)
-CREATE DATABASE IF NOT EXISTS my_xterm DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-USE my_xterm;
+-- 重要：不要在此写 CREATE DATABASE / USE <库名>！
+-- spring.sql.init 与业务共用同一连接池，USE 会把连接切到固定库，导致多环境(dev/prd)串库。
+-- 目标库由各环境 spring.datasource.url 决定（dev=my_xterm / yyprd=my_xterm_prov），库需预先建好。
 
 -- 用户表
 CREATE TABLE IF NOT EXISTS t_user (
@@ -39,7 +40,7 @@ SET @sql = (SELECT IF(COUNT(*) = 0,
     'ALTER TABLE t_host_group ADD COLUMN parent_id VARCHAR(32) DEFAULT NULL COMMENT ''父分组id，为空表示根文件夹'' AFTER name',
     'SELECT 1')
     FROM INFORMATION_SCHEMA.COLUMNS
-    WHERE TABLE_SCHEMA = 'my_xterm' AND TABLE_NAME = 't_host_group' AND COLUMN_NAME = 'parent_id');
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 't_host_group' AND COLUMN_NAME = 'parent_id');
 PREPARE stmt FROM @sql;
 EXECUTE stmt;
 DEALLOCATE PREPARE stmt;

@@ -42,15 +42,17 @@
     <logger name="org.hibernate.engine.QueryParameters" level="DEBUG" />
     <logger name="org.hibernate.engine.query.HQLQueryPlan" level="DEBUG" />
   -->
-    <!--myibatis log configure-->
+    <!-- 业务代码日志级别（原 application.yml 中的 logging.level.top.yms.xterm: debug 迁移至此） -->
+    <logger name="top.yms.xterm" level="debug"/>
+
+    <!-- mybatis / jdbc 日志：改走 slf4j 后这些日志只会写文件，不会打印到控制台 -->
     <logger name="org.apache.ibatis" level="TRACE"/>
     <logger name="java.sql.Connection" level="DEBUG"/>
     <logger name="java.sql.Statement" level="DEBUG"/>
     <logger name="java.sql.PreparedStatement" level="DEBUG"/>
 
-    <!-- 日志输出级别 -->
+    <!-- 日志输出级别：只挂 FILE，不挂 STDOUT，因此控制台无任何日志输出 -->
     <root level="info">
-<!--        <appender-ref ref="STDOUT" />-->
         <appender-ref ref="FILE"/>
     </root>
 </configuration>
