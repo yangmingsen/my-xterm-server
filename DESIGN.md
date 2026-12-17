@@ -399,7 +399,10 @@ top.yms.xterm
 
 开发过程中解决的几个关键点，供后续维护参考：
 
-1. **端口被环境变量覆盖**：环境注入了 `SERVER__PORT=60030`，Spring Boot 宽松绑定会映射为 `server.port`，覆盖配置文件的 8090。命令行启动必须显式带 `--server.port=18090`（优先级最高）；或在 IDEA Run Configuration 中配置。
+1. **端口被环境变量覆盖**：环境注入了 `SERVER__PORT`（值为 51790，随环境变化），Spring Boot 宽松绑定会映射为 `server.port`，覆盖配置文件端口。命令行启动必须显式带 `--server.port=<端口>`（优先级最高）；或在 IDEA Run Configuration 中配置。
+   - 各环境端口：`application.yml` 默认 8090；`application-dev.yml` = **8020**（dev）；`application-yyprd.yml` = **9020**（prd）。
+   - 前端通过域名访问后端：dev `http://api.myxtermtest.yms.top/api` → nginx → 8020；prd `http://api.myxterm.yms.top/api` → nginx → 9020。hosts 已将两域名映射到 `127.0.0.1`。
+   - nginx 对两个域名的 `location /` 均配置 `proxy_http_version 1.1` + `proxy_set_header Upgrade $http_upgrade` + `proxy_set_header Connection $connection_upgrade`（`map $http_upgrade` 生成），保证 WebSocket（`/ws/terminal`、`/ws/upload-progress`）可经域名升级到 101，无需为 WS 单开端口。
 2. **MyBatis-Plus 3.5.9 兼容问题**：3.5.9 将 `PaginationInnerInterceptor` 拆分到 `mybatis-plus-jsqlparser` 模块，boot3 starter 未默认携带。降级到 **3.5.7**，分页拦截器仍在 `extension` 包，结构稳定。
 3. **SSHJ 0.39 API 差异**：`loadKeys` 只接受文件路径，不支持 PEM 字符串——改用 `OpenSSHKeyFile` / `PKCS8KeyFile` 的 `init(Reader, PasswordFinder)`；`SFTPClient.get/put` 不接受流——改用 `RemoteFile.read/write` 循环；resize 用公共方法 `SessionChannel.changeWindowDimensions(cols, rows, 0, 0)`（早期误用反射调不存在的 `requestWindowChange`，异常被吞导致全屏程序布局错误，见 6.4）。
 4. **WS 链路 UserContext 为空**：WS 不经过 MVC 拦截器，导致用户隔离校验失败。增加 `getMyHost(hostId, userId)` 重载，WS 显式传 userId（见 4.4）。
@@ -437,3 +440,4 @@ top.yms.xterm
 - 会话/分组 CRUD；越权连接他人 `hostId` 被正确拦截。
 - 使用测试服务器 `10.240.32.60:22`（root）完成 SSH 连接、登录 banner 接收、命令 `echo` 回显。
 - SFTP 列目录；Vite 代理下的 WebSocket 链路（`/api` 与 `/ws` 均正常转发）。
+- 域名方案：dev 域名 `api.myxtermtest.yms.top` → nginx → 后端 8020，REST 登录返回正常业务 JSON；WebSocket（upload-progress）经域名握手升级到 `101`（直连 8020 同为 101，行为一致）。prod 域名 `api.myxterm.yms.top` → nginx → 9020（配置已就绪，后端按 prd profile 启动即可）。

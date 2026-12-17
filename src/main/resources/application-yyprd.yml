@@ -1,0 +1,39 @@
+server:
+  port: 9020
+
+spring:
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://localhost:3306/my_xterm_prov?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: root
+    password: ymsyms
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      password: redis123456
+      database: 7
+      timeout: 5000ms
+      lettuce:
+        pool:
+          max-active: 20
+          max-idle: 10
+          min-idle: 2
+
+# JWT 配置
+jwt:
+  secret: my-xterm-jwt-secret-key-2026-yms-top-please-change-in-production
+  expiration: 604800000 # 7天(毫秒)
+
+# 凭据加密密钥 (AES-256, 必须16/24/32字节)
+crypto:
+  aes-key: xterm-aes-key-2026-yms-32bytes!!
+
+# SSH 连接配置
+ssh:
+  connect-timeout: 10000
+  keepalive-interval: 30
+
+# CORS 允许的源
+cors:
+  allowed-origins: http://localhost:5173,http://127.0.0.1:5173
