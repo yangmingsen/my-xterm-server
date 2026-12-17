@@ -409,6 +409,24 @@ top.yms.xterm
 5. **部分 SSH 服务器拒绝 env 请求**：`setEnvVar("LANG")` 抛 `chanreq for env ... failed`，包裹 try-catch 容错；TERM 改由 `allocatePTY` 在 pty-req 阶段指定，避开 env 限制。
 6. **`allocateDefaultPTY()` 用 vt100**：导致 less/vim 不进备用屏、退出不清屏（详见 6.2 第 4 步）。改用 `allocatePTY("xterm-256color", ...)` 解决。实测 `$TERM=xterm-256color`，less 进入 1049h、退出 1049l，退出即清屏。
 6. **Maven `.part.lock` 残留**：依赖下载中断会留下锁文件导致访问被拒，清理 `~/.m2/repository` 下的 `*.part.lock` / `*.part` 后恢复。
+7. **日志只写文件、不打印控制台**：
+   - 根因：`application.yml` 里 MyBatis 配了 `log-impl: org.apache.ibatis.logging.stdout.StdOutImpl`，它绕过 logback 直接 `System.out.println` 每条 SQL 和 Row，所以控制台（IDEA Run / bat 脚本）会刷出全表查询结果（曾误以为是"生产环境查到 dev 数据"）。
+   - 处理：① `log-impl` 改为 `org.apache.ibatis.logging.slf4j.Slf4jImpl`，SQL 交由 slf4j→logback；② 原 `application.yml` 的 `logging.level.top.yms.xterm: debug` 迁移到 `logback.xml` 的 `<logger name="top.yms.xterm" level="debug"/>`；③ `logback.xml` 的 `root` 只挂 `FILE` appender（`STDOUT` 不挂），因此控制台无任何日志、全部写入 `C:\logs\my-xterm-server\my-xterm-prov-*.log`。
+   - 验证：新 jar 启动后控制台 0 行 SQL，日志文件正常写入。若需临时在控制台调试 SQL，把 `log-impl` 改回 `StdOutImpl` 即可。
+   - 注意：改源码配置后必须 `mvn package` 重新打 jar 并覆盖部署目录 `D:\usr\local\my-xterm-server\my-xterm-server.jar`，否则脚本仍跑旧配置（旧 jar 内是 `StdOutImpl` + `active: dev`）。
+8. **生产环境跨域（CORS Missing Allow Origin）**：生产前端经 nginx 在 `http://localhost:9092` 提供（nginx server listen 9092 → `D:/usr/local/view-resource/myxtermview/dist`），API 走 `http://api.myxterm.yms.top`，属跨域。浏览器 OPTIONS 预检被后端拒绝——`application-yyprd.yml` 的 `cors.allowed-origins` 只配了 5173，不含 9092，返回 `403 Invalid CORS request`。
+   - 修复：`application-yyprd.yml` 白名单追加 `http://localhost:9092,http://127.0.0.1:9092`（保留 5173 便于调试）；以后若前端改用正式域名在此追加即可。
+   - 验证：OPTIONS 预检（Origin=9092）由 403 变 200 且返回 `Access-Control-Allow-Origin: http://localhost:9092` 等完整头。
+   - 排查要点：`cors.allowed-origins` 由 `WebConfig.addCorsMappings` 读取（`allowedOriginPatterns` + `allowCredentials(true)`）；跨域拒绝不写业务日志，需用 `curl -X OPTIONS -H "Origin: ..."` 直接验证。
+9. **"dev 数据出现在生产界面"的排查（配置本身无误）**：生产页面（localhost:9092）曾显示 dev 库才有的分组（dev/test/国际打包），而 `my_xterm_prov` 三表全空。
+   - 结论：这是**重启过程中的旧状态/遗留连接**，不是配置错误。证据链：① 源码与 `target/classes` 的 `application-yyprd.yml` 均指向 `my_xterm_prov`，无 JVM 参数、无环境变量覆盖；② 生产日志显示 `profile=yyprd`、Hikari 连接池 9 条连接全部指向 `my_xterm_prov`；③ 曾有一次 `admin/admin123` 登录返回 dev 库 admin 的 id（2133093591554654209），紧接着重启后再登录返回 **401**（prd 库空、无此用户），证明旧实例连 dev、新实例连 prd；④ processlist 中残留一条 idle 的 `my_xterm` 连接（62215，time 递增），是旧进程遗留、非当前池在用。
+   - 排查手法：`SELECT id,db,host FROM information_schema.processlist WHERE db LIKE 'my_xterm%'` + `netstat -ano | grep :3306` 定位连接属于哪个 PID；用生产域名登录看返回 user.id 属于哪个库可一锤定音。
+   - 处理：确保只有一个生产实例在运行，重启后确认连接池全部指向 prd 库；前端强制刷新（清 localStorage）避免旧 token / UI 状态残留。
+10. **【真正根因】schema.sql 硬编码 `USE my_xterm` 导致多环境串库**：上一条观察到的"dev 数据串到生产"，根因是 `schema.sql` 开头写了 `CREATE DATABASE IF NOT EXISTS my_xterm; USE my_xterm;`，且兼容语句里 `TABLE_SCHEMA='my_xterm'`。
+   - 机制：`spring.sql.init.mode=always` 执行 schema.sql 时，`USE my_xterm` 把连接池连接的当前库切到 dev 库；sql.init 与业务共用同一 Hikari 连接池，且连接归还后当前库不复位，导致之后 `DataInitializer` 的 `userMapper.selectCount/insert` 全落在 dev 库——所以 prd 库建了表却永远 0 行，admin 一直被插进 dev 库。
+   - 修复：删除 schema.sql 的 `CREATE DATABASE` / `USE`（目标库由各环境 `spring.datasource.url` 决定：dev=my_xterm、yyprd=my_xterm_prov，库需预先建好）；`TABLE_SCHEMA='my_xterm'` 改为 `TABLE_SCHEMA=DATABASE()`。已同步源码、`target/classes`、部署 jar 三处。
+   - 验证：修复后以 yyprd 启动，prd 库自动创建 admin（id 全新、create_time 当场），生产域名/端口登录返回 200 且 userId 属于 prd 库。
+   - 教训：**schema.sql 里禁止写 `USE <固定库名>`**（多环境必串库）；建库留给外部初始化或用 `${}` 占位，库名判断用 `DATABASE()`。
 
 ---
 
