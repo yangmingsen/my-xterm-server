@@ -1,6 +1,8 @@
 package top.yms.xterm.ssh;
 
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import net.schmizz.sshj.SSHClient;
 import net.schmizz.sshj.sftp.*;
 import net.schmizz.sshj.transport.verification.PromiscuousVerifier;
@@ -8,11 +10,13 @@ import net.schmizz.sshj.userauth.keyprovider.KeyProvider;
 import net.schmizz.sshj.userauth.keyprovider.OpenSSHKeyFile;
 import net.schmizz.sshj.userauth.keyprovider.PKCS8KeyFile;
 import net.schmizz.sshj.userauth.password.PasswordUtils;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import top.yms.xterm.entity.HostEntity;
 import top.yms.xterm.exception.BusinessException;
 import top.yms.xterm.service.HostService;
 import top.yms.xterm.util.AesUtil;
+import top.yms.xterm.util.UserContext;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -22,12 +26,26 @@ import java.io.StringReader;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 /**
- * SFTP 文件管理：每次操作建立短连接，简单可靠。
+ * SFTP 文件管理。
+ *
+ * 连接复用：按 hostId 缓存 SSHClient（TCP + 认证只做一次），每个操作仍新建独立的
+ * SFTPClient 通道。SSHJ 的 SSHClient 非线程安全，故同一 hostId 的所有操作在
+ * synchronized 锁内串行执行；不同主机之间互不影响、可并行。
+ *
+ * 生命周期：
+ *  - 每个操作前校验会话归属（getMyHost），缓存命中也不跳过权限校验；
+ *  - 连接带上 30s keepalive，避免服务端 ClientAlive 空闲掐断；
+ *  - 连接失效（isConnected/isAuthenticated 为 false 或操作抛 IOException）时自动重建并重试一次；
+ *  - 定时清理空闲超时（默认 5 分钟）的连接，应用关闭时关闭全部。
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class SftpService {
@@ -50,18 +68,97 @@ public class SftpService {
     private static final int MAX_DEPTH = 32;
     private static final long MAX_TRANSFER_BYTES = 500L * 1024 * 1024;
 
-    private SSHClient connect(String hostId) {
-        return connect(hostId, null);
+    /** 连接保活间隔：小于服务端常见 ClientAlive 阈值，防止空闲被掐断 */
+    private static final int KEEPALIVE_MS = 30_000;
+    /** 空闲回收阈值：连接超过该时长未被使用则关闭 */
+    private static final long IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+    /** 定时清理周期 */
+    private static final long EVICT_PERIOD_MS = 60 * 1000;
+
+    /** 每个 hostId 一条缓存记录：持有一个 SSHClient + 一把串行锁 + 最近使用时间 */
+    private final Map<String, ConnLease> leases = new ConcurrentHashMap<>();
+
+    private static class ConnLease {
+        volatile SSHClient client;
+        volatile long lastUsed;
+        final Object lock = new Object();
     }
 
-    /** 显式 userId：供 StreamingResponseBody 等异步线程使用（线程无 UserContext ThreadLocal） */
-    private SSHClient connect(String hostId, String userId) {
-        HostEntity host = (userId == null)
-                ? hostService.getMyHost(hostId)
-                : hostService.getMyHost(hostId, userId);
+    /**
+     * 统一的"取连接 -> 建 SFTP 通道 -> 执行 -> 关通道"模板。
+     * userId 为 null 时从 ThreadLocal 取；异步线程（StreamingResponseBody）传显式 userId。
+     */
+    private <T> T withSftp(String hostId, String userId, SftpAction<T> action) {
+        HostEntity host = resolveHost(hostId, userId);   // 缓存命中也校验归属
+        ConnLease lease = leases.computeIfAbsent(hostId, k -> new ConnLease());
+        synchronized (lease.lock) {
+            lease.lastUsed = System.currentTimeMillis();
+            // 首次或连接已失效 -> 重建
+            if (!isAlive(lease.client)) {
+                lease.client = newClient(host);
+                log.debug("SFTP 新建连接 hostId={} -> {}@{}:{}", hostId, host.getUsername(), host.getHost(), host.getPort());
+            } else {
+                log.debug("SFTP 复用连接 hostId={}", hostId);
+            }
+            // 仅当"连接确实失活"才重建重试一次：业务性 IO 错误（文件不存在、权限不足、
+            // 超限等）连接仍存活，直接抛出，避免对 rename/delete 这类操作重复执行。
+            SFTPClient sftp = null;
+            try {
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    try {
+                        sftp = lease.client.newSFTPClient();
+                        return action.apply(sftp);
+                    } catch (IOException e) {
+                        if (isAlive(lease.client)) {
+                            throw new BusinessException(500, "SFTP 操作失败: " + e.getMessage());
+                        }
+                        log.warn("SFTP 连接中断(hostId={}), 第{}次重建重试: {}", hostId, attempt + 1, e.getMessage());
+                        closeQuietly(lease.client);
+                        lease.client = newClient(host);   // 重建
+                        if (attempt == 1) {
+                            throw new BusinessException(500, "SFTP 操作失败（连接中断）: " + e.getMessage());
+                        }
+                    } finally {
+                        if (sftp != null) {
+                            try { sftp.close(); } catch (Exception ignored) {}
+                            sftp = null;
+                        }
+                    }
+                }
+            } finally {
+                if (sftp != null) {
+                    try { sftp.close(); } catch (Exception ignored) {}
+                }
+            }
+            throw new BusinessException(500, "SFTP 操作失败");
+        }
+    }
+
+    @FunctionalInterface
+    private interface SftpAction<T> {
+        T apply(SFTPClient sftp) throws IOException;
+    }
+
+    /** 校验归属并取回会话实体（含解密所需的密文字段） */
+    private HostEntity resolveHost(String hostId, String userId) {
+        String effectiveUserId = (userId == null) ? UserContext.getUserId() : userId;
+        HostEntity host = hostService.getMyHost(hostId, effectiveUserId);
         if (host == null) {
             throw new BusinessException(404, "会话不存在或无权限");
         }
+        return host;
+    }
+
+    private boolean isAlive(SSHClient client) {
+        return client != null && client.isConnected() && client.isAuthenticated();
+    }
+
+    private void closeQuietly(SSHClient client) {
+        if (client == null) return;
+        try { client.close(); } catch (Exception ignored) {}
+    }
+
+    private SSHClient newClient(HostEntity host) {
         SSHClient client = new SSHClient();
         client.addHostKeyVerifier(new PromiscuousVerifier());
         client.setConnectTimeout(10000);
@@ -72,9 +169,10 @@ public class SftpService {
             } else {
                 client.authPassword(host.getUsername(), aesUtil.decrypt(host.getPasswordEnc()));
             }
+            client.getConnection().getKeepAlive().setKeepAliveInterval(KEEPALIVE_MS);
             return client;
         } catch (Exception e) {
-            try { client.close(); } catch (Exception ignored) {}
+            closeQuietly(client);
             throw new BusinessException(500, "SFTP 连接失败: " + e.getMessage());
         }
     }
@@ -93,30 +191,48 @@ public class SftpService {
         return kf;
     }
 
+    /** 定时回收空闲连接 */
+    @Scheduled(fixedDelay = EVICT_PERIOD_MS)
+    public void evictIdle() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, ConnLease> entry : leases.entrySet()) {
+            ConnLease lease = entry.getValue();
+            synchronized (lease.lock) {
+                if (now - lease.lastUsed > IDLE_TIMEOUT_MS && isAlive(lease.client)) {
+                    closeQuietly(lease.client);
+                    lease.client = null;
+                    log.debug("SFTP 空闲连接已回收 hostId={}", entry.getKey());
+                }
+            }
+        }
+    }
+
+    /** 应用关闭时释放全部连接 */
+    @PreDestroy
+    public void closeAll() {
+        for (ConnLease lease : leases.values()) {
+            synchronized (lease.lock) {
+                closeQuietly(lease.client);
+                lease.client = null;
+            }
+        }
+        leases.clear();
+    }
+
     /** 列出目录 */
     public List<FileItem> list(String hostId, String path) {
         String dir = (path == null || path.isBlank()) ? "." : path;
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
-            return listFiles(sftp, dir);
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "读取目录失败: " + e.getMessage());
-        }
+        return withSftp(hostId, null, sftp -> listFiles(sftp, dir));
     }
 
     /** 一次连接完成 canonicalize + ls，返回绝对路径和文件列表 */
     public BrowseResult browse(String hostId, String path) {
         String dir = (path == null || path.isBlank()) ? "." : path;
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        return withSftp(hostId, null, sftp -> {
             String canonical = sftp.canonicalize(dir);
             if (canonical == null || canonical.isBlank()) canonical = dir;
             return new BrowseResult(canonical, listFiles(sftp, canonical));
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "读取目录失败: " + e.getMessage());
-        }
+        });
     }
 
     private List<FileItem> listFiles(SFTPClient sftp, String dir) throws IOException {
@@ -137,14 +253,10 @@ public class SftpService {
 
     /** 解析当前会话用户的 home 目录绝对路径（如 /root、/home/yms） */
     public String home(String hostId) {
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        return withSftp(hostId, null, sftp -> {
             String home = sftp.canonicalize(".");
             return (home == null || home.isBlank()) ? "." : home;
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "读取 home 目录失败: " + e.getMessage());
-        }
+        });
     }
 
     private String normPath(String dir) {
@@ -154,7 +266,7 @@ public class SftpService {
 
     /** 下载文件或目录；目录递归打成 zip 返回 */
     public DownloadFile downloadEntry(String hostId, String path, boolean directoryHint) {
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        return withSftp(hostId, null, sftp -> {
             String name = baseName(path);
             FileMode.Type type = sftp.stat(path).getType();
             // 以服务端 stat 结果为准，避免前端 directory 标记过期导致误下载
@@ -171,26 +283,18 @@ public class SftpService {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             copyRemoteFile(sftp, path, bytes, new long[1]);
             return new DownloadFile(name, "application/octet-stream", bytes.toByteArray());
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "下载失败: " + e.getMessage());
-        }
+        });
     }
 
     /** 查询文件大小（流式下载用它设置 Content-Length，前端据此算进度） */
     public long fileSize(String hostId, String path) {
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        return withSftp(hostId, null, sftp -> {
             FileAttributes attrs = sftp.stat(path);
             if (attrs.getSize() > MAX_TRANSFER_BYTES) {
                 throw new BusinessException(500, "文件超过 500MB，已终止下载");
             }
             return attrs.getSize();
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "读取文件信息失败: " + e.getMessage());
-        }
+        });
     }
 
     /** 流式下载单个文件：边读 SFTP 边写入响应输出流，前端可实时看到进度 */
@@ -200,17 +304,14 @@ public class SftpService {
 
     /** 流式下载（异步线程用显式 userId 校验会话归属） */
     public void streamFile(String hostId, String path, OutputStream out, String userId) {
-        try (SSHClient client = connect(hostId, userId); SFTPClient sftp = client.newSFTPClient()) {
+        withSftp(hostId, userId, sftp -> {
             if (sftp.stat(path).getType() == FileMode.Type.DIRECTORY) {
                 throw new BusinessException(500, "该路径是目录，请使用目录下载");
             }
             copyRemoteFile(sftp, path, out, new long[1]);
             out.flush();
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "下载失败: " + e.getMessage());
-        }
+            return null;
+        });
     }
 
     private void writeDirToZip(SFTPClient sftp, String dir, String zipPrefix,
@@ -268,13 +369,10 @@ public class SftpService {
 
     /** 上传单个文件：从输入流读取 */
     public void upload(String hostId, String dir, String filename, InputStream in) {
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        withSftp(hostId, null, sftp -> {
             writeFile(sftp, joinPath(dir, safeRelativePath(filename)), in);
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "上传失败: " + e.getMessage());
-        }
+            return null;
+        });
     }
 
     /** 上传本地文件夹：paths 为相对路径（含子目录），自动创建缺失的父目录 */
@@ -287,7 +385,7 @@ public class SftpService {
         if (paths == null || streams == null || paths.size() != streams.size()) {
             throw new BusinessException(400, "上传参数不正确");
         }
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        withSftp(hostId, null, sftp -> {
             for (int i = 0; i < paths.size(); i++) {
                 String relative = safeRelativePath(paths.get(i));
                 String target = joinPath(dir, relative);
@@ -297,11 +395,8 @@ public class SftpService {
                     writeFile(sftp, target, in, uploadId);
                 }
             }
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "上传失败: " + e.getMessage());
-        }
+            return null;
+        });
     }
 
     private void writeFile(SFTPClient sftp, String target, InputStream in) throws IOException {
@@ -340,32 +435,26 @@ public class SftpService {
     }
 
     public void mkdir(String hostId, String path) {
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        withSftp(hostId, null, sftp -> {
             sftp.mkdirs(path);
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "新建目录失败: " + e.getMessage());
-        }
+            return null;
+        });
     }
 
     public void delete(String hostId, String path, boolean directory) {
         deleteMany(hostId, List.of(new DeleteTarget(path, directory)));
     }
 
-    /** 一次连接批量删除多个文件/目录，避免逐项删除反复建立 SSH 连接 */
+    /** 一次调用完成批量删除，复用同一连接 */
     public void deleteMany(String hostId, List<DeleteTarget> targets) {
         if (targets == null || targets.isEmpty()) return;
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        withSftp(hostId, null, sftp -> {
             for (DeleteTarget t : targets) {
                 if (t == null || t.path() == null || t.path().isBlank()) continue;
                 deleteRecursive(sftp, t.path(), t.directory(), 0);
             }
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "删除失败: " + e.getMessage());
-        }
+            return null;
+        });
     }
 
     private void deleteRecursive(SFTPClient sftp, String path, boolean directory, int depth) throws IOException {
@@ -390,12 +479,9 @@ public class SftpService {
     }
 
     public void rename(String hostId, String from, String to) {
-        try (SSHClient client = connect(hostId); SFTPClient sftp = client.newSFTPClient()) {
+        withSftp(hostId, null, sftp -> {
             sftp.rename(from, to);
-        } catch (BusinessException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new BusinessException(500, "重命名失败: " + e.getMessage());
-        }
+            return null;
+        });
     }
 }
