@@ -59,6 +59,11 @@ public class TerminalSession {
         client.setTimeout(0);
         try {
             client.connect(host, port);
+            // SSH 层心跳：每 30s 向服务端发一个 keepalive 全局请求，阻止服务端
+            // ClientAliveInterval/CountMax 因长时间空闲把连接掐断（用户切走一会儿回来
+            // 输入无反应、随后收到 closed，根因就在这里）。客户端也需按 SSH 协议
+            // 回应服务端的 keepalive；SSHJ 内部已处理。间隔需小于服务端超时阈值。
+            client.getConnection().getKeepAlive().setKeepAliveInterval(30_000);
             if (authType == AuthType.KEY) {
                 KeyProvider keyProvider = loadPrivateKey(credential, passphrase);
                 client.authPublickey(username, keyProvider);
