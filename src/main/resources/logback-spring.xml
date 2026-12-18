@@ -61,7 +61,7 @@
 
     <!-- 日志输出级别：只挂 FILE，不挂 STDOUT，因此控制台无任何日志输出 -->
     <root level="info">
-        <appender-ref ref="STDOUT" />
+<!--        <appender-ref ref="STDOUT" />-->
         <appender-ref ref="FILE"/>
     </root>
 </configuration>
