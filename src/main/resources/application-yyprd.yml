@@ -39,3 +39,8 @@ ssh:
 # 5173 为开发调试保留。若以后前端改用正式域名（如 http://myxterm.yms.top），在此追加即可。
 cors:
   allowed-origins: http://localhost:9092,http://127.0.0.1:9092,http://localhost:5173,http://127.0.0.1:5173
+
+# 日志配置（由 logback-spring.xml 读取；部署到 Linux 时把 home 改为如 /var/log/my-xterm-server）
+log:
+  home: C:/logs/my-xterm-server
+  file-prefix: my-xterm-prov

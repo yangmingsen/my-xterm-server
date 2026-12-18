@@ -414,7 +414,12 @@ top.yms.xterm
    - 处理：① `log-impl` 改为 `org.apache.ibatis.logging.slf4j.Slf4jImpl`，SQL 交由 slf4j→logback；② 原 `application.yml` 的 `logging.level.top.yms.xterm: debug` 迁移到 `logback.xml` 的 `<logger name="top.yms.xterm" level="debug"/>`；③ `logback.xml` 的 `root` 只挂 `FILE` appender（`STDOUT` 不挂），因此控制台无任何日志、全部写入 `C:\logs\my-xterm-server\my-xterm-prov-*.log`。
    - 验证：新 jar 启动后控制台 0 行 SQL，日志文件正常写入。若需临时在控制台调试 SQL，把 `log-impl` 改回 `StdOutImpl` 即可。
    - 注意：改源码配置后必须 `mvn package` 重新打 jar 并覆盖部署目录 `D:\usr\local\my-xterm-server\my-xterm-server.jar`，否则脚本仍跑旧配置（旧 jar 内是 `StdOutImpl` + `active: dev`）。
-8. **生产环境跨域（CORS Missing Allow Origin）**：生产前端经 nginx 在 `http://localhost:9092` 提供（nginx server listen 9092 → `D:/usr/local/view-resource/myxtermview/dist`），API 走 `http://api.myxterm.yms.top`，属跨域。浏览器 OPTIONS 预检被后端拒绝——`application-yyprd.yml` 的 `cors.allowed-origins` 只配了 5173，不含 9092，返回 `403 Invalid CORS request`。
+8. **日志路径按环境动态配置**：原 `logback.xml` 顶部 `<property name="LOG_HOME" value="C:\logs\my-xterm-server\">` 写死目录、文件名前缀也写死 `my-xterm-dev`（曾靠手改部署 jar 内的配置区分 dev/prod，易出错）。
+   - 方案：`logback.xml` 改名为 **`logback-spring.xml`**（Spring Boot 专属文件名，由其亲自加载，才支持 `<springProperty>`/`springProfile>`；普通 `logback.xml` 由 logback 在 Spring 容器初始化前加载，读不到 yml 属性）。用 `<springProperty scope="context" name="LOG_HOME" source="log.home" defaultValue="..."/>` 和 `LOG_PREFIX`←`log.file-prefix` 注入变量，`fileNamePattern` 用 `${LOG_HOME}/${LOG_PREFIX}-%d{yyyy-MM-dd}.%i.log`。
+   - 各环境 yml 配置：`application-dev.yml` 加 `log.home: C:/logs/my-xterm-server` + `log.file-prefix: my-xterm-dev`；`application-yyprd.yml` 加同名 + `my-xterm-prov`。路径用 `/` 兼容 Windows/Linux，部署 Linux 时把 `home` 改为如 `/var/log/my-xterm-server` 即可。命令行 `--log.home=... --log.file-prefix=...` 也可覆盖（优先级高于 yml，适合临时验证/运维）。
+   - 旧 `logback.xml` 改名为 `logback.xml.bak` 保留（两份同时存在会冲突）。同步 `target/classes`（删旧 xml、加新 xml 与改后 yml），`mvn package` 重新打包并覆盖部署 jar。
+   - 验证：临时实例带 `--log.home=/tmp/logtest --log.file-prefix=probe-prefix` 启动，日志生成为 `probe-prefix-2026-12-17.0.log` 且默认目录无该文件，证明动态注入生效；临时实例已按端口精确停止。
+9. **生产环境跨域（CORS Missing Allow Origin）**：生产前端经 nginx 在 `http://localhost:9092` 提供（nginx server listen 9092 → `D:/usr/local/view-resource/myxtermview/dist`），API 走 `http://api.myxterm.yms.top`，属跨域。浏览器 OPTIONS 预检被后端拒绝——`application-yyprd.yml` 的 `cors.allowed-origins` 只配了 5173，不含 9092，返回 `403 Invalid CORS request`。
    - 修复：`application-yyprd.yml` 白名单追加 `http://localhost:9092,http://127.0.0.1:9092`（保留 5173 便于调试）；以后若前端改用正式域名在此追加即可。
    - 验证：OPTIONS 预检（Origin=9092）由 403 变 200 且返回 `Access-Control-Allow-Origin: http://localhost:9092` 等完整头。
    - 排查要点：`cors.allowed-origins` 由 `WebConfig.addCorsMappings` 读取（`allowedOriginPatterns` + `allowCredentials(true)`）；跨域拒绝不写业务日志，需用 `curl -X OPTIONS -H "Origin: ..."` 直接验证。

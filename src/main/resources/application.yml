@@ -1,6 +1,6 @@
 spring:
   profiles:
-    active: yyprd
+    active: dev
   application:
     name: my-xterm-server
   jackson:

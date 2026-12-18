@@ -1,0 +1,46 @@
+server:
+  port: 9020
+
+spring:
+  datasource:
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://localhost:3306/my_xterm_prov?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: root
+    password: Qwer@1234
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      #password: redis123456
+      database: 7
+      timeout: 5000ms
+      lettuce:
+        pool:
+          max-active: 20
+          max-idle: 10
+          min-idle: 2
+
+# JWT 配置
+jwt:
+  secret: my-xterm-jwt-secret-key-2026-yms-top-please-change-in-production
+  expiration: 604800000 # 7天(毫秒)
+
+# 凭据加密密钥 (AES-256, 必须16/24/32字节)
+crypto:
+  aes-key: xterm-aes-key-2026-yms-32bytes!!
+
+# SSH 连接配置
+ssh:
+  connect-timeout: 10000
+  keepalive-interval: 30
+
+# CORS 允许的源
+# 生产前端经 nginx 在 9092 端口提供（http://localhost:9092），需放行；
+# 5173 为开发调试保留。若以后前端改用正式域名（如 http://myxterm.yms.top），在此追加即可。
+cors:
+  allowed-origins: http://localhost:9092,http://127.0.0.1:9092,http://10.240.32.60:9092,http://10.240.32.60:9092,api.myxterm.yms.top
+
+# 日志配置（由 logback-spring.xml 读取；路径分隔符用 / 兼容 Windows/Linux）
+log:
+  home: /logs/my-xterm-server
+  file-prefix: my-xterm-prd
