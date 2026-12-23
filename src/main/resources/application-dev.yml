@@ -34,9 +34,11 @@ ssh:
   connect-timeout: 10000
   keepalive-interval: 30
 
-# CORS 允许的源
+# CORS 允许的源（allowed-hosts × allowed-ports 笛卡尔积组装 Origin，并自动追加本机 IP）
 cors:
-  allowed-origins: http://localhost:5173,http://127.0.0.1:5173
+  allowed-hosts: 127.0.0.1,localhost
+  allowed-ports: 5173
+  allowed-method: OPTIONS,HEAD,GET,POST,PUT,DELETE,PATCH
 
 # 日志配置（由 logback-spring.xml 读取；路径分隔符用 / 兼容 Windows/Linux）
 log:
