@@ -423,6 +423,7 @@ top.yms.xterm
    - 修复：`application-yyprd.yml` 白名单追加 `http://localhost:9092,http://127.0.0.1:9092`（保留 5173 便于调试）；以后若前端改用正式域名在此追加即可。
    - 验证：OPTIONS 预检（Origin=9092）由 403 变 200 且返回 `Access-Control-Allow-Origin: http://localhost:9092` 等完整头。
    - 排查要点：`cors.allowed-origins` 由 `WebConfig.addCorsMappings` 读取（`allowedOriginPatterns` + `allowCredentials(true)`）；跨域拒绝不写业务日志，需用 `curl -X OPTIONS -H "Origin: ..."` 直接验证。
+   - 后续改造（2026-12-23）：跨域配置迁移为 `GlobalCorsConfig`（`CorsFilter` Bean），配置项改为 `cors.allowed-hosts` × `cors.allowed-ports` 笛卡尔积组装 Origin（并自动追加本机 IP `HostIPUtil.getLocalIP()`），另配 `cors.allowed-method`；`WebConfig` 不再管 CORS。各环境 yml：dev `hosts=127.0.0.1,localhost / ports=5173`；yyprd `ports=9092,5173`；prd60 `hosts=127.0.0.1,localhost,10.240.32.60 / ports=9092`。
 9. **"dev 数据出现在生产界面"的排查（配置本身无误）**：生产页面（localhost:9092）曾显示 dev 库才有的分组（dev/test/国际打包），而 `my_xterm_prov` 三表全空。
    - 结论：这是**重启过程中的旧状态/遗留连接**，不是配置错误。证据链：① 源码与 `target/classes` 的 `application-yyprd.yml` 均指向 `my_xterm_prov`，无 JVM 参数、无环境变量覆盖；② 生产日志显示 `profile=yyprd`、Hikari 连接池 9 条连接全部指向 `my_xterm_prov`；③ 曾有一次 `admin/admin123` 登录返回 dev 库 admin 的 id（2133093591554654209），紧接着重启后再登录返回 **401**（prd 库空、无此用户），证明旧实例连 dev、新实例连 prd；④ processlist 中残留一条 idle 的 `my_xterm` 连接（62215，time 递增），是旧进程遗留、非当前池在用。
    - 排查手法：`SELECT id,db,host FROM information_schema.processlist WHERE db LIKE 'my_xterm%'` + `netstat -ano | grep :3306` 定位连接属于哪个 PID；用生产域名登录看返回 user.id 属于哪个库可一锤定音。

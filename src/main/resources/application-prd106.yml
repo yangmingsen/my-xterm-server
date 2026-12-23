@@ -4,15 +4,15 @@ server:
 spring:
   datasource:
     driver-class-name: com.mysql.cj.jdbc.Driver
-    url: jdbc:mysql://localhost:3306/my_xterm_prov?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
-    username: root
-    password: Qwer@1234
+    url: jdbc:mysql://mysql.db.yms.top:3306/my_xterm_prov?useUnicode=true&characterEncoding=UTF-8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: app
+    password: ymsyms
   data:
     redis:
-      host: localhost
+      host: redis.db.yms.top
       port: 6379
       #password: redis123456
-      database: 7
+      database: 5
       timeout: 5000ms
       lettuce:
         pool:
@@ -38,7 +38,9 @@ ssh:
 # 生产前端经 nginx 在 9092 端口提供（http://localhost:9092），需放行；
 # 5173 为开发调试保留。若以后前端改用正式域名（如 http://myxterm.yms.top），在此追加即可。
 cors:
-  allowed-origins: http://localhost:9092,http://127.0.0.1:9092,http://10.240.32.60:9092,http://10.240.32.60:9092,api.myxterm.yms.top
+  allowed-hosts: 10.240.1.106
+  allowed-ports: 9092
+  allowed-method: OPTIONS,HEAD,GET,POST,PUT,DELETE,PATCH
 
 # 日志配置（由 logback-spring.xml 读取；路径分隔符用 / 兼容 Windows/Linux）
 log:
