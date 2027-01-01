@@ -18,6 +18,12 @@ spring:
       mode: always
       schema-locations: classpath:schema.sql
       continue-on-error: true
+  # HikariCP 连接池
+  # keepalive-time：每 5 分钟对空闲连接做一次保活探测，避免空闲连接被中间网关/防火墙
+  # 静默丢弃后，MySQL 侧仍保留“僵尸连接”（需小于 max-lifetime，默认 30 分钟）
+  datasource:
+    hikari:
+      keepalive-time: 300000
 
 server:
   port: 8090
